@@ -162,11 +162,11 @@ conduct, and the process for submitting merge requests to us.
 
 ### Contributors
 
-- **Enrico Sorbera**  
+- **Donato Meoli**  
   Dipartimento di Informatica  
   Università di Pisa
 
-- **Donato Meoli**  
+- **Enrico Sorbera**  
   Dipartimento di Informatica  
   Università di Pisa
 
