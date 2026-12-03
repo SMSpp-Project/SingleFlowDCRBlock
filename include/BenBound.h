@@ -59,6 +59,7 @@
 #include "DCR.h"
 
 #include <vector>
+#include <unordered_map>
 
 
 /*--------------------------------------------------------------------------*/
@@ -176,6 +177,8 @@ public:
   double lbArg = 0;       ///< the abscissa at which lbBound was read
   std::size_t lbCuts = 0; ///< Cuts.size() when lbBound was last computed
   double lbA = 0 , lbB = 0; ///< the endpoints lbBound was computed for
+  bool lbValid = false;
+  double lbPm = 0, lbPq = 0, lbMm = 0, lbMq = 0;
 
   double lbBound; ///< a *valid* lower bound on the minimum of d( . ) over
                   /// the WHOLE subinterval: the minimum, over
@@ -319,6 +322,11 @@ public:
 
  void Solve();
 
+ /// Continue a search stopped ONLY by its cut budget, after raising it.
+ /// Keeps the partition, cuts, bounds and cumulative new-cut counter.
+ void ContinueSolve();
+ bool cutBudgetReached() const { return f_cut_budget_reached; }
+
  /// Maximum new cuts per Solve() [unlimited], including the initial cut.
  /// Copies across subintervals and reused cuts do not consume the budget.
  /// A nonconvex pair needs two remaining slots. The limit must be positive.
@@ -332,6 +340,9 @@ public:
  }
  int getMaxCuts() const { return( f_max_cuts ); }
  int getNumGeneratedCuts() const { return( f_generated_cuts ); }
+ std::size_t getEnvelopeCacheHits() const { return f_envelope_cache_hits; }
+ std::size_t getEnvelopeRecomputations() const { return f_envelope_recomputations; }
+ std::size_t getBranchProbeCacheHits() const { return f_probe_cache_hits; }
 
  /** @} ---------------------------------------------------------------------*/
 /*----------------------------------GET RESULTS-----------------------------*/
@@ -588,6 +599,7 @@ protected:
  void collect_branch_paths( bool on ) {
   f_collect_branch_paths = on;
   f_branch_result = {};
+  f_probe_cache.clear();
   lagSol.setCollectBranchPaths( on );
   }
 
@@ -611,7 +623,15 @@ private:
  bool f_collect_branch_paths = false;
  int f_max_cuts = std::numeric_limits< int >::max();
  int f_generated_cuts = 0;
+ bool f_cut_budget_reached = false;
+ bool f_continue_solve = false;
  BranchPaths f_branch_result;
+ // Exact r_min keys, scoped to one loaded instance/fresh Solve(). ContinueSolve
+ // retains these witnesses; LoadProblem and a fresh Solve invalidate them.
+ std::unordered_map<double,BranchPaths> f_probe_cache;
+ std::size_t f_probe_cache_hits = 0, f_envelope_cache_hits = 0;
+ std::size_t f_envelope_recomputations = 0;
+ void refresh_interval_bound(int i);
 
  /// snapshot the final defining cuts without rerunning the subproblem
  void capture_branch_result( double z );

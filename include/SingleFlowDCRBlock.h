@@ -458,7 +458,10 @@ public:
   *   reserved rate guaranteed to the flow along the selected path;
   *
   * - the single continuous nonnegative ColVariable theta_min, the burst-
-  *   delay term associated with r_min.
+  *   delay term associated with r_min;
+  *
+  * - continuous nonnegative node orders (path_order), appended after the
+  *   existing groups and used to exclude selected directed cycles.
   *
   * See the general notes of the class for the exact meaning of these
   * variables. */
@@ -472,6 +475,9 @@ public:
   * - if get_NNodes() > 0, a std::vector< FRowConstraint > with exactly
   *   get_NNodes() entries, the entry i being the flow conservation equation
   *   of node i (field E), exactly as in MCFBlock;
+  *
+  * - node-order rows u_i - u_j + |N| x_ij <= |N|-1. With binary unit
+  *   flow, these exclude circulations and impose one simple s-t path.
   *
   * - the single FRowConstraint DCR_cnst encoding the end-to-end delay bound
   *   of the flow, i.e.,
@@ -900,7 +906,8 @@ public:
   * the flow. This clearly requires the Variable of the SingleFlowDCRBlock
   * to have been defined, i.e., that generate_abstract_variables() has been
   * called prior to this method. The parameter feps is the relative accuracy
-  * defining "approximately". The parameter "useabstract" has the same
+  * defining "approximately". Selected directed cycles are excluded in both
+  * representations. The parameter "useabstract" has the same
   * meaning as in is_feasible(). */
 
  bool flow_feasible( double feps , bool useabstract = false );
@@ -1402,6 +1409,7 @@ public:
    throw( std::invalid_argument( "invalid arc name" ) );
 
   x[ arc ].set_value( FSol );
+  update_path_order();
   }
 
 /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -*/
@@ -1948,6 +1956,8 @@ public:
  std::vector< ColVariable > x;     ///< the binary routing variables X[i,j]
  std::vector< ColVariable > r;     ///< the reserved-rate variables R[i,j]
  std::vector< ColVariable > theta; ///< the per-arc burst-delay variables
+ std::vector< ColVariable > path_order; ///< continuous node orders, excluding cycles
+ std::vector< FRowConstraint > path_acyclic; ///< MTZ rows for the selected arcs
 
  ColVariable r_min;      ///< the minimum reserved rate along the path
  ColVariable theta_min;  ///< the burst-delay term associated with r_min
@@ -1958,8 +1968,8 @@ public:
   * generate_abstract_constraints() does currently *not* construct/add UB
   * (the arc-capacity link between X[i,j] and R[i,j] being instead enforced
   * via Indicator_cnst_r1), even though it does set the AR & HasBnd bit; the
-  * chg_ucap[s]() methods will still try to update UB[] whenever that bit is
-  * set, which requires UB to have been sized elsewhere first. */
+  * chg_ucap[s]() update Indicator_cnst_r1, the delay row and the r_min
+  * big-M rows rather than this unused legacy vector. */
 
  FRowConstraint DCR_cnst;  ///< the end-to-end DCR delay constraint
 
@@ -1991,6 +2001,11 @@ public:
 /*--------------------------------------------------------------------------*/
 
  private:
+
+ /// Complete a routing solution with node orders; cycles remain infeasible.
+ void update_path_order();
+ /// Synchronize capacity links, delay coefficients and the r_min big-M.
+ void update_abstract_capacity( Index arc , double capacity , ModParam issueMod );
 
 /*--------------------------------------------------------------------------*/
 /*-------------------------- PRIVATE METHODS -------------------------------*/

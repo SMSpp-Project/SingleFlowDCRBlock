@@ -692,6 +692,7 @@ void SingleFlowDCRBlock::generate_abstract_variables( Configuration * stvv )
    var.set_type( ColVariable::kNonNegative );
 
   add_static_variable( theta );
+
   }
 
  // the aggregate minimum reserved rate r_min and its burst-delay term
@@ -704,6 +705,15 @@ void SingleFlowDCRBlock::generate_abstract_variables( Configuration * stvv )
  theta_min.set_type( ColVariable::kNonNegative );
 
  add_static_variable( theta_min );
+
+ // Append to preserve the positions of all pre-existing variable groups.
+ // Flow balance alone also admits disconnected circulations. Node orders
+ // exclude every selected directed cycle, including self loops. Together
+ // with binary unit flow this describes one simple source-to-sink path.
+ path_order.resize( get_NNodes() );
+ for( auto & var : path_order )
+  var.set_type( ColVariable::kNonNegative );
+ add_static_variable( path_order , "path_order" );
 
  AR |= HasVar;
 
@@ -844,6 +854,11 @@ void SingleFlowDCRBlock::generate_abstract_constraints( Configuration * stcc )
  if( AR & HasFlw ) // bound constraints there already
   return;          // nothing to do
 
+ // The indicator formulation needs finite big-M coefficients.
+ for( Index a=0 ; a<get_NArcs() ; ++a )
+  if( !std::isfinite(get_U(a)) || get_U(a)<=0 )
+   throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
+
  if( ! ( AR & HasFlw ) ) {
 
   // count number of nonzeroes in each constraint, i.e., #FS( i ) + #BS( i )
@@ -889,6 +904,21 @@ void SingleFlowDCRBlock::generate_abstract_constraints( Configuration * stcc )
 
  AR |= HasFlw;
 
+ path_acyclic.resize( get_NArcs() );
+ for( Index a = 0 ; a < get_NArcs() ; ++a ) {
+  LinearFunction::v_coeff_pair terms;
+  if( SN[a] != EN[a] ) {
+   terms.emplace_back( &path_order[SN[a]-1] , 1.0 );
+   terms.emplace_back( &path_order[EN[a]-1] , -1.0 );
+  }
+  terms.emplace_back( &x[a] , double(get_NNodes()) );
+  path_acyclic[a].set_lhs( -Inf<double>() );
+  path_acyclic[a].set_rhs( double(get_NNodes()) - 1 );
+  path_acyclic[a].set_function( new LinearFunction(std::move(terms)) );
+ }
+ add_static_constraint( path_acyclic , "path_acyclic" );
+ update_path_order();
+
  // generate the DCR constraint- - - - - - - - - - - - - - - - - - - - - -
  // the end-to-end delay constraint
  //   sum_j theta[ j ] + x[ j ] * ( MTU / U[ j ] + LinkDelays[ j ] +
@@ -902,8 +932,9 @@ void SingleFlowDCRBlock::generate_abstract_constraints( Configuration * stcc )
  LinearFunction::v_coeff_pair v_var;
  for( Index j = 0 ; j < get_NArcs() ; ++j ) {
   v_var.push_back( std::make_pair( &theta[ j ] , 1.0 ) );
-  v_var.push_back( std::make_pair( &x[ j ] , MTU / U[ j ] + LinkDelays[ j ] +
-                                             NodeDelays[ SN[ j ] - 1 ] ) );
+  v_var.push_back( std::make_pair( &x[ j ] , MTU / get_U(j) +
+       (LinkDelays.empty()?0:LinkDelays[j]) +
+       (NodeDelays.empty()?0:NodeDelays[SN[j]-1]) ) );
   }
  v_var.push_back( std::make_pair( &theta_min , 1.0 ) );
  LinearFunction * Funct = new LinearFunction( std::move( v_var ) );
@@ -1192,7 +1223,8 @@ bool SingleFlowDCRBlock::flow_feasible( c_double feps , bool useabstract )
 {
  if( useabstract && ( AR & HasFlw ) )
   // do it using the abstract representation, if possible - - - - - - - - - -
-  return( RowConstraint::is_feasible( E , feps ) );
+  return( RowConstraint::is_feasible( E , feps ) &&
+          RowConstraint::is_feasible( path_acyclic , feps ) );
 
  // do it using the physical representation - - - - - - - - - - - - - - - - -
  // i.e., read the routing out of the Variable and check that
@@ -1230,6 +1262,25 @@ bool SingleFlowDCRBlock::flow_feasible( c_double feps , c_Vec_double & X )
   if( slck > feps )
    return( false );
   }
+
+ // A unit flow can satisfy all balances and still contain a beneficial
+ // cycle when the routing objective has signed coefficients. Require an
+ // acyclic support, just as the abstract node-order formulation does.
+ std::vector< std::vector<Index> > next( get_NNodes() );
+ Subset indegree( get_NNodes() , 0 );
+ const double used = used_threshold( feps );
+ for( Index a=0 ; a<get_NArcs() ; ++a )
+  if( !is_deleted(a) && X[a]>used ) {
+   next[SN[a]-1].push_back(EN[a]-1);
+   ++indegree[EN[a]-1];
+  }
+ Subset queue;
+ for( Index v=0 ; v<get_NNodes() ; ++v )
+  if( !indegree[v] ) queue.push_back(v);
+ for( std::size_t k=0 ; k<queue.size() ; ++k )
+  for( auto v : next[queue[k]] )
+   if( !--indegree[v] ) queue.push_back(v);
+ if( queue.size()!=get_NNodes() ) return false;
 
  return( true );
 
@@ -1448,7 +1499,9 @@ bool SingleFlowDCRBlock::is_feasible( bool useabstract , Configuration * fsbc )
    ColVariable::is_feasible( x , feps ) &&
    ColVariable::is_feasible( r , feps ) &&
    ColVariable::is_feasible( theta , feps ) &&
+   ColVariable::is_feasible( path_order , feps ) &&
    RowConstraint::is_feasible( E , feps , rel_viol ) &&
+   RowConstraint::is_feasible( path_acyclic , feps , rel_viol ) &&
    RowConstraint::is_feasible( DCR_cnst , feps , rel_viol ) &&
    RowConstraint::is_feasible( Indicator_cnst_rmin , feps , rel_viol ) &&
    RowConstraint::is_feasible( Indicator_cnst_r1 , feps , rel_viol ) &&
@@ -1650,6 +1703,7 @@ void SingleFlowDCRBlock::map_back_solution( Block * R3B ,
         ++xi , ++r3bxi )
     if( ! xi->is_fixed() )
      xi->set_value( r3bxi->get_value() );
+  update_path_order();
   }
  } // end( SingleFlowDCRBlock::map_back_solution )
 
@@ -1690,6 +1744,7 @@ void SingleFlowDCRBlock::map_forward_solution( Block * R3B ,
         ++xi , ++r3bxi )
     if( ! r3bxi->is_fixed() )
      r3bxi->set_value( xi->get_value() );
+  DCRB->update_path_order();
   }
  } // end( SingleFlowDCRBlock::map_forward_solution )
 
@@ -2063,6 +2118,8 @@ void SingleFlowDCRBlock::set_x( c_Vec_double_it fstrt , Range rng )
        i < std::min( rng.second , get_NArcs() ) ; ++i )
    ( xi++ )->set_value( *( fstrt++ ) );
 
+ update_path_order();
+
  } // end( SingleFlowDCRBlock::set_x( range ) )
 
 /*--------------------------------------------------------------------------*/
@@ -2078,9 +2135,53 @@ void SingleFlowDCRBlock::set_x( c_Vec_double_it fstrt , c_Subset sbst )
   while( ( it != sbst.end() ) && ( *it < get_NArcs() ) )
    x[ *( it++ ) ].set_value( *( fstrt++ ) );
 
+ update_path_order();
+
  return;
 
  } // end( SingleFlowDCRBlock::set_x( subset ) )
+
+void SingleFlowDCRBlock::update_path_order()
+{
+ if( path_order.empty() ) return;
+ Subset indegree(get_NNodes(),0), queue;
+ std::vector<std::vector<Index>> next(get_NNodes());
+ for( auto & var : path_order ) var.set_value(0);
+ for( Index a=0 ; a<get_NArcs() ; ++a )
+  if( !is_deleted(a) && x[a].get_value()>0.5 ) {
+   next[SN[a]-1].push_back(EN[a]-1);
+   ++indegree[EN[a]-1];
+  }
+ for( Index v=0 ; v<get_NNodes() ; ++v )
+  if( !indegree[v] ) queue.push_back(v);
+ for( std::size_t k=0 ; k<queue.size() ; ++k ) {
+  const auto u=queue[k];
+  for( auto v : next[u] ) {
+   path_order[v].set_value(std::max(path_order[v].get_value(),
+                                  path_order[u].get_value()+1));
+   if( !--indegree[v] ) queue.push_back(v);
+  }
+ }
+}
+
+void SingleFlowDCRBlock::update_abstract_capacity(Index arc,double capacity,
+                                                ModParam issueMod)
+{
+ if(!std::isfinite(capacity) || capacity<=0)
+  throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
+ const auto mp=un_ModBlock(issueMod);
+ get_lfc(&Indicator_cnst_r1[arc])->modify_coefficient(0,-capacity,mp);
+ const double delay=MTU/capacity+(LinkDelays.empty()?0:LinkDelays[arc])+
+                    (NodeDelays.empty()?0:NodeDelays[SN[arc]-1]);
+ get_lfc(&DCR_cnst)->modify_coefficient(2*arc+1,delay,mp);
+ double maximum=capacity;
+ for(Index a=0;a<get_NArcs();++a)
+  maximum=std::max(maximum,a==arc?capacity:get_U(a));
+ for(auto & row:Indicator_cnst_rmin) {
+  get_lfc(&row)->modify_coefficient(1,maximum,mp);
+  row.set_rhs(maximum,mp);
+ }
+}
 
 /*--------------------------------------------------------------------------*/
 
@@ -2515,13 +2616,17 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Range rng ,
   not_ModBlock( issueAMod );
   auto ampar = open_if_needed( issueAMod , rng.second - rng.first );
 
+  for(auto it=NCap_it;it!=NCap_it+(rng.second-rng.first);++it)
+   if(!std::isfinite(*it) || *it<=0)
+    throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
+
   Index i = rng.first;
 
   // static part
   for( ; i < std::min( rng.second , get_NArcs() ) ; ++i , ++NCap_it )
    if( ( ! std::isnan( C[ i ] ) ) && ( U[ i ] != *NCap_it ) ) {
     U[ i ] = *NCap_it;
-    UB[ i ].set_rhs( *NCap_it , ampar );
+    update_abstract_capacity( i , *NCap_it , ampar );
    }
 
   close_if_needed( ampar , rng.second - rng.first );
@@ -2621,13 +2726,17 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Subset && nms ,
   not_ModBlock( issueAMod );
   auto ampar = open_if_needed( issueAMod , nms.size() );
 
+  for(double value:NC)
+   if(!std::isfinite(value) || value<=0)
+    throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
+
   // static part
   auto nit = nms.begin();
   auto NCit = NC.begin();
   for( ; ( nit != nms.end() ) && ( *nit < get_NArcs() ) ; ++NCit , ++nit ) {
    if( ( ! std::isnan( C[ *nit ] ) ) && ( U[ *nit ] != *NCit ) ) {
     U[ *nit ] = *NCit;
-    UB[ *nit ].set_rhs( *NCit , ampar );
+    update_abstract_capacity( *nit , *NCit , ampar );
     }
    }
 
@@ -2661,6 +2770,9 @@ void SingleFlowDCRBlock::chg_ucap( double NCap , Index arc ,
 {
  if( arc >= get_NArcs() )
   throw( std::invalid_argument( "invalid arc name" ) );
+ if(not_dry_run(issueAMod) && (AR & HasFlw) &&
+    (!std::isfinite(NCap) || NCap<=0))
+  throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
 
  if( U.empty() ) {  // all the capacities are infinite
   if( NCap >= Inf< double >() )
@@ -2685,7 +2797,7 @@ void SingleFlowDCRBlock::chg_ucap( double NCap , Index arc ,
    throw( std::logic_error(
     "bound constraints not defined, cannot change capacity" ) );
 
-  UB[ arc ].set_rhs( NCap , issueAMod );
+  update_abstract_capacity( arc , NCap , issueAMod );
   }
 
  // issue "physical Modification" - - - - - - -
@@ -3219,6 +3331,7 @@ void SingleFlowDCRBlock::guts_of_destructor( void )
 
  // clear the flow conservation constraints
  Constraint::clear( E ); // static
+ Constraint::clear( path_acyclic );
 
  DCR_cnst.clear();
  Constraint::clear( Indicator_cnst_rmin );
@@ -3236,6 +3349,7 @@ void SingleFlowDCRBlock::guts_of_destructor( void )
  x.clear(); // static
  r.clear();
  theta.clear();
+ path_order.clear();
 
  U.clear();
  C.clear();

@@ -1633,93 +1633,119 @@ static void test_block_change( void )
 class InspectRelaxation : public SFDCRBRelaxationSolver {
 public:
  bool closed(Index a) {return arc_closed(a);}
- bool required(Index a) {return v_required[a];}
- void force_routing(std::vector<bool> required) { v_required=std::move(required); }
  bool has_branch_witness() const { return( branch_result().available ); }
  bool has_fresh_instance() const { return( f_instance_fresh ); }
+ bool allows_pair() { return path_pair_legal(); }
+ bool usable_pair() { return has_usable_path_pair(); }
+ bool infer_routing(std::vector<bool> & routing) {
+  return infer_fixed_routing(routing)!=RoutingFix::None;
+ }
+ bool propagate() { return propagate_routing(); }
+ bool effective_required(Index a) const { return arc_implied_used(a); }
+ bool effective_closed(Index a) { return arc_closed(a); }
+ bool valid_routing(const SingleFlowDCRBlock::Vec_double & x) {return routing_is_path(x);}
+ bool interrupt_polish() {
+  DCRDeadline expired(0);setDeadline(&expired);
+  try { polish_solution(); }
+  catch(const DCRDeadline::Expired &) {setDeadline(nullptr);return true;}
+  setDeadline(nullptr);return false;
+ }
+ void set_pair(std::vector<int> plus,std::vector<int> minus) {
+  v_branch_plus=std::move(plus);v_branch_minus=std::move(minus);
+ }
  double certificate() const { return( f_cert ); }
+ void weaken_certificate(double bound) { f_cert=std::min(f_cert,bound); }
  double original( double value ) const { return( original_bound( value ) ); }
  double internal( double value ) const { return( internal_bound( value ) ); }
 };
 
 static void test_rabax_negative_cycles()
 {
- Net g;
- g.n=4; g.s=0; g.t=1; g.rate=1; g.burst=1; g.deadline=100;
- g.ndel.assign(4,0);
- g.arc(0,1,8,1); g.arc(2,3,8,1); g.arc(3,2,8,1);
- SingleFlowDCRBlock blk; load(blk,g);
- blk.generate_abstract_variables(); blk.generate_objective();
- auto obj=dynamic_cast<FRealObjective *>(blk.get_objective());
- auto fn=dynamic_cast<LinearFunction *>(obj->get_function());
- fn->add_variable(blk.i2p_x(1),-10);
- fn->add_variable(blk.i2p_x(2),-10);
- const std::string roundtrip="rabax-xcost-roundtrip.nc4";
- {
-  netCDF::NcFile out(roundtrip,netCDF::NcFile::replace);
-  blk.serialize(out);
- }
- {
-  netCDF::NcFile in(roundtrip,netCDF::NcFile::read);
-  SingleFlowDCRBlock copy;copy.deserialize(in);
+ // A beneficial disconnected circulation belongs to the old binary-flow
+ // model, but is not a routing of the PDF's single-simple-path problem.
+ Net g;g.n=4;g.s=0;g.t=1;g.rate=1;g.burst=1;g.deadline=100;
+ g.ndel.assign(4,0);g.arc(0,1,8,1);g.arc(2,3,8,1);g.arc(3,2,8,1);
+ SingleFlowDCRBlock blk;load(blk,g);blk.generate_abstract_variables();blk.generate_objective();
+ auto fn=dynamic_cast<LinearFunction *>(dynamic_cast<FRealObjective *>(blk.get_objective())->get_function());
+ fn->add_variable(blk.i2p_x(1),-10);fn->add_variable(blk.i2p_x(2),-10);
+ const std::string file="rabax-xcost-roundtrip.nc4";
+ {netCDF::NcFile out(file,netCDF::NcFile::replace);blk.serialize(out);}
+ {netCDF::NcFile in(file,netCDF::NcFile::read);SingleFlowDCRBlock copy;copy.deserialize(in);
   check(copy.get_x_obj_coeff(1)==-10 && copy.get_x_obj_coeff(2)==-10,
-        "RABaX: XCost lost in netCDF round trip");
- }
- std::remove(roundtrip.c_str());
- InspectRelaxation rs; blk.register_Solver(&rs);
- rs.set_par("intRefineSplits",0); rs.set_par("intMaxCuts",1);
- check(rs.int_par_str2idx("intRoutingFallback")==rs.intRoutingFallback &&
-       rs.get_dflt_int_par(rs.intRoutingFallback)==1 &&
-       rs.dbl_par_str2idx("dblRefineTime")==rs.dblRefineTime,
-       "RABaX: registered refinement parameters");
- double best=Inf<double>(); int nodes=0, terminal=0;
- std::function<void()> visit=[&]() {
-  ++nodes;
-  double opt=Inf<double>();
-  for(int mask=0;mask<8;++mask) {
-   SingleFlowDCRBlock::Vec_double X(3),R(3);
-   bool matches=true; double cost=0;
-   for(int a=0;a<3;++a) {
-    X[a]=R[a]=(mask>>a)&1;
-    if((rs.closed(a)&&X[a]) || (rs.required(a)&&!X[a])) matches=false;
-    cost+=(a==0?1:-9)*X[a];
-   }
-   if(matches && blk.flow_feasible(0,X) && blk.delay_feasible(0,X,R)) opt=std::min(opt,cost);
-  }
-  int status=rs.compute();
-  if(status==Solver::kInfeasible) {
-   check(!std::isfinite(opt),"RABaX: false infeasibility in binary tree"); return;
-  }
-  check(status==Solver::kOK,"RABaX: binary fallback stopped prematurely");
-  check(rs.get_lb()<=opt+1e-6,"RABaX: invalid original-objective bound");
-  if(rs.has_true_var_solution()) {
-   check(rs.get_true_ub()>=opt-1e-6,"RABaX: invalid original-objective UB");
-   best=std::min(best,rs.get_true_ub());
-  }
-  if(rs.get_true_ub()-rs.get_lb()<=1e-6) { ++terminal; return; }
-  auto branches=rs.branch();
-  check(branches.size()==2,"RABaX: fallback is not binary");
-  for(auto change:branches) {
-   auto undo=rs.apply(change,true); visit();
-   rs.apply(undo); delete undo; delete change;
-  }
- };
- visit();
- check(near(best,-17),"RABaX: missed beneficial binary circulation");
- check(nodes>1 && terminal>0,"RABaX: fallback/terminal rate solve not exercised");
- // Lossy corrections cannot be inverted into lower-bound oracle hints.
- check(!std::isfinite(rs.internal(-17)),"RABaX: inverted lossy bound correction");
+        "RaBAX paths: netCDF lost signed fixed costs");}
+ std::remove(file.c_str());
+ InspectRelaxation rs;blk.register_Solver(&rs);
+ bool rejected=false;try {rs.set_par(rs.intRoutingFallback,1);}
+ catch(const std::invalid_argument &) {rejected=true;}
+ check(rejected && rs.get_int_par(rs.intRoutingFallback)==0 &&
+       rs.get_dflt_int_par(rs.intRoutingFallback)==0,
+       "RaBAX paths: binary equality fallback can still be enabled");
+ check(rs.compute()==Solver::kOK && near(rs.get_true_ub(),1) && rs.get_lb()<=1 &&
+       1-rs.get_lb()<=1e-6,"RaBAX paths: accepted a beneficial disconnected cycle");
+ SingleFlowDCRBlock::Vec_double cycle{1,1,1};
+ check(!blk.flow_feasible(0,cycle) && !rs.valid_routing(cycle),
+       "RaBAX paths: Block or incumbent checker accepts a circulation");
+ check(!std::isfinite(rs.internal(-17)),"RaBAX paths: inverted a lossy bound correction");
  blk.unregister_Solver(&rs);
+}
+
+static void test_block_path_domain()
+{
+ Net g;g.n=4;g.s=0;g.t=1;g.rate=1;g.burst=1;g.deadline=100;
+ g.ndel.assign(4,0);g.arc(0,1,8,1);g.arc(2,3,8,1);g.arc(3,2,8,1);
+ SingleFlowDCRBlock blk;load(blk,g);blk.generate_abstract_constraints();
+ std::vector<double> cycle{1,1,1}, rates{1,1,1};
+ blk.set_x(cycle.begin());blk.set_r(rates.begin());
+ check(!blk.is_feasible() && !blk.flow_feasible(0,true),
+       "Block path model: physical or abstract formulation admits a cycle");
+ cycle={1,0,0};rates={1,0,0};blk.set_x(cycle.begin());blk.set_r(rates.begin());
+ check(blk.is_feasible() && blk.flow_feasible(0,true),
+       "Block path model: setters fail to complete a simple path with orders");
+ std::unique_ptr<Solution> solution(blk.get_Solution(nullptr,false));
+ cycle={1,1,1};blk.set_x(cycle.begin());solution->write(&blk);
+ check(blk.flow_feasible(0,true),"Block path model: solution round trip loses orders");
+ rates={2,0,0};blk.set_r(rates.begin());
+ blk.chg_ucap(1,0);
+ check(!blk.link_feasible(0,true),"Block capacity update: stale abstract capacity link");
+ std::vector<double> capacities{4,6,7};
+ blk.chg_ucaps(SingleFlowDCRBlock::MF_dbl_sp(capacities),Block::Range(0,3));
+ check(blk.link_feasible(0,true),"Block range capacity update: incorrect link");
+ capacities={1,5};
+ blk.chg_ucaps(SingleFlowDCRBlock::MF_dbl_sp(capacities),Block::Subset{0,2},true);
+ check(!blk.link_feasible(0,true),"Block subset capacity update: stale link");
+
+ // Zero delays are compacted to empty vectors on deserialization.
+ const std::string file="path-domain-roundtrip.nc4";
+ {netCDF::NcFile f(file,netCDF::NcFile::replace);blk.serialize(f);}
+ {netCDF::NcFile f(file,netCDF::NcFile::read);SingleFlowDCRBlock copy;
+  copy.deserialize(f);copy.generate_abstract_constraints();
+  cycle={1,0,0};copy.set_x(cycle.begin());
+  check(copy.flow_feasible(0,true),"Block path model: compact NetCDF abstract formulation");}
+ std::remove(file.c_str());
+
+ // The feasible reduced graph can consist of exactly one capacity-boundary
+ // path. Interpolation toward that endpoint must not stall one ulp below it.
+ Net h;h.n=4;h.s=0;h.t=3;h.rate=.62;h.burst=.82;
+ h.deadline=.93670957361222851;h.ndel.assign(4,0);
+ h.arc(0,1,8.51,3.66,.14);h.arc(1,3,8.41,3.27,.27);
+ h.arc(0,2,5.5,.59,.06);h.arc(2,3,5.65,.90,.01);
+ h.arc(1,2,5.05,3.65,.15);h.arc(2,1,4.1,1.57,.20);
+ SingleFlowDCRBlock b;load(b,h);InspectRelaxation rs;b.register_Solver(&rs);
+ rs.set_par(rs.dblMaxTime,1.0);rs.set_par(rs.intInitialCuts,8);
+ rs.set_par(rs.intMaxCuts,32);rs.set_par(rs.intRefineSplits,4);
+ const int status=rs.compute();
+ check(status==Solver::kOK && rs.get_lb()<=8.33+1e-6,
+       "RaBAX boundary: interpolation stalls or publishes an invalid bound");
+ b.unregister_Solver(&rs);
 }
 
 static void test_rabax_fixed_rates()
 {
- // One mandatory arc, active delay: r = (MTU+burst)/(D-MTU/U).
+ // One unique path arc, active delay: r = (MTU+burst)/(D-MTU/U).
  Net g; g.n=2;g.s=0;g.t=1;g.rate=1;g.burst=2;g.deadline=1;
  g.ndel.assign(2,0);g.arc(0,1,8,3);
  SingleFlowDCRBlock blk;load(blk,g);
  InspectRelaxation rs;blk.register_Solver(&rs);
- rs.force_routing({true});
  const double opt=9/(1-1.0/8);
  check(rs.compute()==Solver::kOK,"RABaX: fixed-rate convex solve did not close");
  check(rs.get_lb()<=opt+1e-9 && rs.get_true_ub()>=opt-1e-9 &&
@@ -1731,58 +1757,127 @@ static void test_rabax_fixed_rates()
  blk.unregister_Solver(&rs);
 }
 
+static void test_routing_presolve()
+{
+ // A unique simple path can coexist with cycles in the physical graph.
+ Net g;g.n=4;g.s=0;g.t=3;g.rate=1;g.burst=1;g.deadline=100;
+ g.ndel.assign(4,0);g.arc(0,1,8,1);g.arc(1,3,8,1);
+ g.arc(1,2,8,1);g.arc(2,1,8,1);g.arc(2,2,8,1);
+ SingleFlowDCRBlock blk;load(blk,g);InspectRelaxation rs;blk.register_Solver(&rs);
+ std::vector<bool> fixed;
+ check(rs.infer_routing(fixed) && fixed==std::vector<bool>({true,true,false,false,false}),
+       "path presolve: missed a unique path in a cyclic graph");
+ std::ostringstream log;rs.set_log(&log);
+ check(rs.compute()==Solver::kOK && rs.has_true_var_solution() &&
+       log.str().find("reason=unique_path_rates")!=std::string::npos &&
+       log.str().find(" cuts=0 ")!=std::string::npos,
+       "path presolve: failed to bypass the master");
+ blk.unregister_Solver(&rs);
+
+ Net partial;partial.n=4;partial.s=0;partial.t=1;partial.rate=1;
+ partial.burst=1;partial.deadline=10;partial.ndel.assign(4,0);
+ partial.arc(0,1,8,1);partial.arc(0,1,8,5);
+ partial.arc(0,2,8,1);partial.arc(3,3,0.5,1);
+ SingleFlowDCRBlock pb;load(pb,partial);InspectRelaxation ps;pb.register_Solver(&ps);
+ check(ps.compute()==Solver::kOK && ps.effective_closed(2) && ps.effective_closed(3),
+       "path propagation: missing capacity/dead-end implications");
+ SingleFlowDCRBlockChange close(SingleFlowDCRBlockChange::eCloseArc,1);
+ auto undo=ps.apply(&close,true);
+ check(ps.compute()==Solver::kOK && near(ps.get_true_ub(),1),"path propagation: child solve");
+ ps.apply(undo);delete undo;
+ check(ps.compute()==Solver::kOK && !ps.effective_closed(1),"path propagation: undo leaked child closure");
+ pb.chg_ucap(8,3);
+ check(ps.compute()==Solver::kOK && !ps.effective_closed(3),"path propagation: stale capacity implication");
+ pb.unregister_Solver(&ps);
+
+ Net h;h.n=2;h.s=0;h.t=1;h.rate=1;h.burst=1;h.deadline=1;
+ h.ndel.assign(2,0);h.arc(0,1,8,1);h.arc(0,1,8,3);
+ SingleFlowDCRBlock ib;load(ib,h);InspectRelaxation is;ib.register_Solver(&is);
+ check(is.compute()==Solver::kOK,"path polish: setup failed");
+ const auto certificate=is.certificate();
+ check(is.interrupt_polish() && is.certificate()==certificate,
+       "path polish: interruption leaked a path-only certificate");
+ check(is.compute()==Solver::kOK && is.has_true_var_solution(),"path polish: resume failed");
+ ib.unregister_Solver(&is);
+
+ // Exhaustively enumerate simple paths under 160 random closure patterns.
+ std::mt19937 rng(3921);
+ for(bool cyclic : {false,true}) {
+  Net q;q.n=4;q.s=0;q.t=3;q.rate=1;q.burst=1;q.deadline=100;
+  q.ndel.assign(4,0);q.arc(0,1,1,1);q.arc(1,3,1,1);q.arc(1,2,1,1);q.arc(2,3,1,1);
+  if(cyclic) {q.arc(2,1,1,1);q.arc(2,2,1,1);}
+  for(int trial=0;trial<80;++trial) {
+   SingleFlowDCRBlock b;load(b,q);InspectRelaxation solver;b.register_Solver(&solver);
+   std::vector<bool> closed(q.m());
+   for(int a=0;a<q.m();++a) if(trial && rng()%3==0) {
+    SingleFlowDCRBlockChange c(SingleFlowDCRBlockChange::eCloseArc,a);solver.apply(&c);closed[a]=true;
+   }
+   const auto paths=all_paths(q,q.s,q.t,[&](int a){return !closed[a];});
+   std::vector<bool> inferred;const bool unique=solver.infer_routing(inferred);
+   check(unique==(paths.size()==1),"path presolve: incorrect uniqueness decision");
+   const bool propagated=solver.propagate();
+   for(const auto & path:paths) {
+    check(propagated,"path propagation: excluded a feasible path");
+    std::vector<bool> selected(q.m());for(int a:path) selected[a]=true;
+    for(int a=0;a<q.m();++a) {
+     check(!solver.effective_closed(a) || !selected[a],"path propagation: invalid zero");
+     check(!solver.effective_required(a) || selected[a],"path propagation: invalid implied one");
+     if(unique) check(inferred[a]==selected[a],"path presolve: wrong unique routing");
+    }
+   }
+   b.unregister_Solver(&solver);
+  }
+ }
+}
+
 static void test_rabax_random_binary()
 {
+ // Exact comparison with enumerated SIMPLE paths, including signed fixed
+ // costs and cyclic physical graphs. Every child change must close an arc.
  std::mt19937 rng(8137);
- for(int trial=0;trial<16;++trial) {
-  Net g;g.n=3;g.s=0;g.t=2;g.rate=1;g.burst=1;g.deadline=100;
-  g.ndel.assign(3,0);
-  g.arc(0,1,8,1);g.arc(1,2,8,1);g.arc(0,2,8,1);
-  g.arc(1,0,8,1);g.arc(2,1,8,1);
-  SingleFlowDCRBlock blk;load(blk,g);
-  blk.generate_abstract_variables();blk.generate_objective();
+ for(int trial=0;trial<32;++trial) {
+  Net g;g.n=4;g.s=0;g.t=3;g.rate=1;g.burst=1;g.deadline=100;
+  g.ndel.assign(4,0);g.arc(0,1,8,1);g.arc(1,3,8,1);g.arc(0,2,8,1);
+  g.arc(2,3,8,1);g.arc(1,2,8,1);g.arc(2,1,8,1);
+  SingleFlowDCRBlock blk;load(blk,g);blk.generate_abstract_variables();blk.generate_objective();
   auto fn=dynamic_cast<LinearFunction *>(dynamic_cast<FRealObjective *>(blk.get_objective())->get_function());
-  std::vector<double> p(g.m());
-  for(int a=0;a<g.m();++a) {p[a]=int(rng()%9)-4;fn->add_variable(blk.i2p_x(a),p[a]);}
+  std::vector<double> fixed(g.m());
+  for(int a=0;a<g.m();++a) {fixed[a]=int(rng()%9)-4;fn->add_variable(blk.i2p_x(a),fixed[a]);}
   InspectRelaxation rs;blk.register_Solver(&rs);
-  rs.set_par(rs.intRefineSplits,4);rs.set_par(rs.intMaxCuts,1);
-  rs.set_par(rs.intRoutingFallback,0);
-  const int without_fallback=rs.compute();
-  const double tolerance=1e-6*std::max(1.0,std::abs(rs.get_true_ub()));
-  if(!std::isfinite(rs.get_true_ub()) || rs.get_true_ub()-rs.get_lb()>tolerance)
-   check(without_fallback==Solver::kStopIter,
-         "random binary: disabled fallback reported an unusable branch pair");
-  rs.set_par(rs.intRoutingFallback,1);
-  double best=Inf<double>();
+  rs.set_par(rs.intInitialCuts,1);rs.set_par(rs.intMaxCuts,trial%2?8:1);
+  rs.set_par(rs.intRefineSplits,trial%3?4:0);
+  double best=Inf<double>();int nodes=0;
   std::function<void()> visit=[&]() {
-   double opt=Inf<double>();
-   for(int mask=0;mask<(1<<g.m());++mask) {
-    SingleFlowDCRBlock::Vec_double X(g.m()),R(g.m());double cost=0;bool match=true;
-    for(int a=0;a<g.m();++a) {
-     X[a]=R[a]=(mask>>a)&1; cost+=(1+p[a])*X[a];
-     if((rs.closed(a)&&X[a])||(rs.required(a)&&!X[a])) match=false;
-    }
-    if(match && blk.flow_feasible(0,X) && blk.delay_feasible(0,X,R)) opt=std::min(opt,cost);
-   }
-   int status=rs.compute();
-   if(status==Solver::kInfeasible) {check(!std::isfinite(opt),"random binary: false infeasibility");return;}
-   check(status==Solver::kOK,"random binary: premature stop");
-   check(rs.get_lb()<=opt+1e-6,"random binary: lower bound exceeds enumerated optimum");
+   check(++nodes<500,"path enumeration: tree did not terminate");if(nodes>=500)return;
+   const auto paths=all_paths(g,g.s,g.t,[&](int a){return !rs.closed(a);});
+   double optimum=Inf<double>();
+   for(const auto & path:paths) {double c=0;for(int a:path)c+=1+fixed[a];optimum=std::min(optimum,c);}
+   const int status=rs.compute();
+   if(status==Solver::kInfeasible) {check(paths.empty(),"path tree: false infeasibility");return;}
+   check(status==Solver::kOK,"path tree: premature stop");
+   check(rs.get_lb()<=optimum+1e-6,"path tree: invalid lower bound");
    if(rs.has_true_var_solution()) {
-    check(rs.get_true_ub()>=opt-1e-6,"random binary: infeasible or mispriced UB");
+    check(rs.get_true_ub()>=optimum-1e-6,"path tree: invalid upper bound");
     best=std::min(best,rs.get_true_ub());
    }
-   if(rs.get_true_ub()-rs.get_lb()<=1e-6) return;
-   for(auto change:rs.branch()) {auto undo=rs.apply(change,true);visit();rs.apply(undo);delete undo;delete change;}
+   if(rs.get_true_ub()-rs.get_lb()<=1e-6)return;
+   const auto children=rs.branch();
+   check(children.size()==2,"path tree: missing two-closure disjunction");
+   auto first=dynamic_cast<SingleFlowDCRBlockChange *>(children[0]);
+   auto second=dynamic_cast<SingleFlowDCRBlockChange *>(children[1]);
+   check(first && second && first->type()==SingleFlowDCRBlockChange::eCloseArc &&
+         second->type()==SingleFlowDCRBlockChange::eCloseArc && first->arc()!=second->arc() &&
+         g.sn[first->arc()]==g.sn[second->arc()],"path tree: a child is not a closing outgoing arc");
+   for(const auto & path:paths)
+    check(std::find(path.begin(),path.end(),first->arc())==path.end() ||
+          std::find(path.begin(),path.end(),second->arc())==path.end(),
+          "path tree: children do not cover the parent");
+   for(auto change:children) {auto undo=rs.apply(change,true);visit();rs.apply(undo);delete undo;delete change;}
   };
   visit();
-  double opt=Inf<double>();
-  for(int mask=0;mask<(1<<g.m());++mask) {
-   SingleFlowDCRBlock::Vec_double X(g.m());double c=0;
-   for(int a=0;a<g.m();++a) {X[a]=(mask>>a)&1;c+=(1+p[a])*X[a];}
-   if(blk.flow_feasible(0,X)) opt=std::min(opt,c);
-  }
-  check(near(best,opt,1e-6),"random binary: missed optimum");
+  double optimum=Inf<double>();
+  for(const auto & path:all_paths(g,g.s,g.t)) {double c=0;for(int a:path)c+=1+fixed[a];optimum=std::min(optimum,c);}
+  check(near(best,optimum,1e-6),"path tree: missed enumerated optimum");
   blk.unregister_Solver(&rs);
  }
 }
@@ -1790,7 +1885,7 @@ static void test_rabax_random_binary()
 static void test_rabax_refinement_tranches()
 {
  Net g;g.n=2;g.s=0;g.t=1;g.rate=1;g.burst=2;g.deadline=1;
- g.ndel.assign(2,0);g.arc(0,1,8,3);
+ g.ndel.assign(2,0);g.arc(0,1,8,3);g.arc(0,1,8,30);
  SingleFlowDCRBlock blk;load(blk,g);
  InspectRelaxation rs;blk.register_Solver(&rs);
  rs.set_par(rs.intRefineSplits,1);rs.set_par(rs.intMaxCuts,1);
@@ -1801,6 +1896,215 @@ static void test_rabax_refinement_tranches()
  blk.chg_cost(0.25,0);rs.compute();
  check(rs.get_lb()<=0.75/(1-1.0/8)+1e-9,
        "RABaX: stale partition survived objective modification");
+ blk.unregister_Solver(&rs);
+}
+
+static void test_pdf_branch_disjunction()
+{
+ Net g;g.n=4;g.s=0;g.t=3;g.rate=1;g.burst=1;g.deadline=100;
+ g.ndel.assign(4,0);g.arc(0,1,1,1);g.arc(1,3,1,1);g.arc(1,2,1,1);
+ g.arc(2,1,1,1);g.arc(2,3,1,1);
+ SingleFlowDCRBlock blk;load(blk,g);InspectRelaxation rs;blk.register_Solver(&rs);
+ rs.set_pair({0,1},{0,2,4});
+ check(rs.allows_pair() && rs.usable_pair(),"PDF branching: rejected paths because graph is cyclic");
+ SingleFlowDCRBlock::Vec_double cycle{1,1,1,1,0};
+ check(!blk.flow_feasible(0,cycle) && !rs.valid_routing(cycle),"PDF branching: circulation accepted as a path");
+ const auto children=rs.branch();
+ auto a=dynamic_cast<SingleFlowDCRBlockChange *>(children[0]);
+ auto b=dynamic_cast<SingleFlowDCRBlockChange *>(children[1]);
+ check(a && b && a->type()==SingleFlowDCRBlockChange::eCloseArc &&
+       b->type()==SingleFlowDCRBlockChange::eCloseArc && a->arc()!=b->arc() &&
+       g.sn[a->arc()]==g.sn[b->arc()],"PDF branching: children are not two zero fixings");
+ for(const auto & path:all_paths(g,g.s,g.t))
+  check(std::find(path.begin(),path.end(),a->arc())==path.end() ||
+        std::find(path.begin(),path.end(),b->arc())==path.end(),"PDF branching: lost a simple path");
+ for(auto change:children)delete change;
+ rs.set_pair({0,1},{0,2,3,1});
+ check(!rs.usable_pair(),"PDF branching: accepted a non-simple witness");
+ blk.unregister_Solver(&rs);
+}
+
+static void test_rabax_active_delay_random()
+{
+ // Independent path enumeration and convex rate optimization, including
+ // signed routing costs, cycles and deadlines close to full capacity.
+ std::mt19937 rng(20261202);
+ for(int trial=0;trial<100;++trial) {
+  Net g;g.n=4;g.s=0;g.t=3;g.rate=.25+(rng()%100)/100.;
+  g.burst=.25+(rng()%200)/100.;g.ndel.assign(4,0);
+  for(auto [i,j]:std::vector<std::pair<int,int>>{{0,1},{1,3},{0,2},{2,3},{1,2},{2,1}})
+   g.arc(i,j,2+(rng()%800)/100.,.2+(rng()%400)/100.,(rng()%30)/100.);
+  const auto paths=all_paths(g,g.s,g.t);double fastest=INF;
+  for(const auto & p:paths) {
+   std::vector<double> rates;for(int a:p) rates.push_back(g.cap[a]);
+   fastest=std::min(fastest,path_delay(g,p,rates));
+  }
+  g.deadline=fastest*(.9+(rng()%250)/100.);
+  SingleFlowDCRBlock b;load(b,g);b.generate_objective();
+  auto fn=dynamic_cast<LinearFunction *>(dynamic_cast<FRealObjective *>(b.get_objective())->get_function());
+  std::vector<double> fixed(g.m()),costs;
+  for(int a=0;a<g.m();++a) {
+   fixed[a]=trial%2?0:(int(rng()%801)-400)/100.;
+   fn->add_variable(b.i2p_x(a),fixed[a]);
+  }
+  double root=INF,best=INF;
+  for(const auto & p:paths) {
+   double c=path_opt_true(g,p,g.rate);
+   if(c!=INF) for(int a:p) c+=fixed[a];
+   costs.push_back(c);root=std::min(root,c);
+  }
+  InspectRelaxation rs;b.register_Solver(&rs);
+  rs.set_par(rs.intInitialCuts,trial%3?1:8);
+  rs.set_par(rs.intMaxCuts,trial%3?8:32);
+  rs.set_par(rs.intRefineSplits,trial%5?4:0);
+  rs.set_par(rs.dblMaxTime,1.0);int nodes=0;
+  const std::string label="active delay #"+std::to_string(trial);
+  std::function<void(double)> visit=[&](double parent) {
+   if(++nodes>200) {check(false,label+": tree did not terminate");return;}
+   double opt=INF;
+   for(std::size_t k=0;k<paths.size();++k)
+    if(std::none_of(paths[k].begin(),paths[k].end(),[&](int a){return rs.closed(a);}))
+     opt=std::min(opt,costs[k]);
+   const int status=rs.compute();
+   if(status==Solver::kInfeasible) {check(opt==INF,label+": false infeasibility");return;}
+   check(status==Solver::kOK,label+": premature stop");if(status!=Solver::kOK)return;
+   const double tol=1e-6*std::max(1.,std::abs(opt));
+   check(opt==INF || rs.get_lb()<=opt+tol,label+": invalid LB");
+   check(rs.get_lb()+1e-8>=parent,label+": lost inherited LB");
+   if(rs.has_true_var_solution()) {
+    check(opt!=INF && rs.get_true_ub()>=opt-tol,label+": invalid UB");
+    best=std::min(best,rs.get_true_ub());
+   }
+   if(rs.get_true_ub()-rs.get_lb()<=1e-6*std::max(1.,std::abs(rs.get_true_ub())))return;
+   const auto children=rs.branch();check(children.size()==2,label+": missing branch");
+   const double bound=rs.get_lb();
+   for(auto change:children) {auto undo=rs.apply(change,true);visit(bound);rs.apply(undo);delete undo;delete change;}
+  };
+  visit(-Inf<double>());
+  check(root==INF?best==INF:near(best,root,1e-6),label+": missed optimum");
+  b.unregister_Solver(&rs);
+ }
+}
+
+static void test_incremental_reuse()
+{
+ struct Probe : BenBound {
+  using BenBound::collect_branch_paths;
+  using BenBound::evaluate_branch_candidate;
+  using BenBound::branch_result;
+  using BenBound::prepare_branch_result;
+ };
+ Net g=base_path();g.arc(0,2,4,2,1);
+ DCRData data;fill(data,g);
+ Probe p;p.collect_branch_paths(true);
+ p.LoadProblem(g.n,g.m(),data.flow,data.links,data.nodes,g.MTU);
+ p.setMaxCuts(4);p.Solve();
+ const double candidate=p.getr_min();
+ p.evaluate_branch_candidate(candidate);
+ const auto first=p.branch_result();
+ check(first.available && first.local_converged,
+       "probe cache: test did not obtain a certified witness");
+ const auto hits=p.getBranchProbeCacheHits();
+ p.evaluate_branch_candidate(candidate);
+ check(p.getBranchProbeCacheHits()==hits+1 &&
+       p.branch_result().plus==first.plus && p.branch_result().minus==first.minus &&
+       p.branch_result().value==first.value,
+       "probe cache: repeated point changed its witness or missed cache");
+ // Intervening points must not limit reuse to the last queried point.
+ p.evaluate_branch_candidate(candidate*1.01);
+ const auto after=p.getBranchProbeCacheHits();
+ p.evaluate_branch_candidate(candidate);
+ check(p.getBranchProbeCacheHits()==after+1,
+       "probe cache: nonconsecutive point was recomputed");
+ p.collect_branch_paths(false);p.collect_branch_paths(true);
+ const auto envelopes=p.getEnvelopeCacheHits();p.prepare_branch_result();
+ check(p.getEnvelopeCacheHits()>envelopes,
+       "envelope cache: branch preparation did not reuse master readings");
+ // A changed physical instance must not reuse the previous witnesses.
+ data.links[0].cost*=2;
+ p.LoadProblem(g.n,g.m(),data.flow,data.links,data.nodes,g.MTU);
+ check(p.getBranchProbeCacheHits()==0 && p.getEnvelopeCacheHits()==0,
+       "reuse: stale cache/counters survived LoadProblem");
+ p.Solve();
+
+ Net h;h.n=2;h.s=0;h.t=1;h.rate=1;h.burst=2;h.deadline=1;
+ h.ndel.assign(2,0);h.arc(0,1,8,3);h.arc(0,1,8,30);
+ SingleFlowDCRBlock blk;load(blk,h);InspectRelaxation rs;
+ blk.register_Solver(&rs);rs.set_par(rs.intInitialCuts,1);rs.set_par(rs.intMaxCuts,8);
+ rs.set_par(rs.intRefineSplits,1);rs.set_par(rs.dblRefineTime,0.0);
+ std::ostringstream log;rs.set_log(&log);
+ rs.compute();const double lb=rs.certificate();
+ const auto profile=log.str().substr(log.str().rfind("[node_profile]"));
+ check(profile.find(" branch_refine_splits=1 ")!=std::string::npos,
+       "refine budget: adaptive rounds exceeded or lost shared split allowance");
+ rs.compute();
+ check(rs.certificate()>lb && rs.get_lb()<=9/(1-1.0/8)+1e-9,
+       "refine budget: next compute did not reset budget or invalidated certificate");
+ blk.unregister_Solver(&rs);
+}
+
+static void test_rabax_parent_certificates()
+{
+ // The cheaper parallel arc must become available again on undo. Inheriting
+ // the expensive child's certificate into its sibling would lose the optimum.
+ Net g; g.n=2; g.s=0; g.t=1; g.rate=1; g.burst=1; g.deadline=10;
+ g.ndel.assign(2,0); g.arc(0,1,8,1); g.arc(0,1,8,5);
+ // Keep an optional circulation so the compatible child still exercises
+ // parent-primal reuse rather than the stronger unique-routing presolve.
+ g.arc(1,0,8,100);
+ SingleFlowDCRBlock blk; load(blk,g);
+ InspectRelaxation rs; blk.register_Solver(&rs);
+ check(rs.get_int_par(rs.int_par_str2idx("intInheritBounds"))==1,
+       "RABaX: parent certificate inheritance default");
+ check(rs.compute()==Solver::kOK,"RABaX: parent certificate root solve");
+ const double parent=rs.get_lb();
+ SingleFlowDCRBlockChange expensive(SingleFlowDCRBlockChange::eCloseArc,0);
+ SingleFlowDCRBlockChange cheap(SingleFlowDCRBlockChange::eCloseArc,1);
+ auto undo=rs.apply(&expensive,true);
+ check(rs.get_lb()==parent,"RABaX: restriction lost the parent's bound");
+ check(rs.compute()==Solver::kOK && rs.get_lb()>parent+1,
+       "RABaX: child failed to strengthen its inherited bound");
+ rs.apply(undo); delete undo;
+ check(rs.get_lb()==parent,"RABaX: undo leaked a child's certificate");
+
+ undo=rs.apply(&expensive,true);
+ rs.set_par(Solver::dblMaxTime,0.0);
+ check(rs.compute()==Solver::kStopTime && rs.get_lb()>=parent,
+       "RABaX: interruption lost the inherited certificate");
+ rs.apply(undo); delete undo;
+ rs.set_par(Solver::dblMaxTime,Inf<double>());
+ check(rs.get_lb()==parent,"RABaX: interrupted child corrupted undo");
+
+ // The only available branching Changes are two different arc closures.
+ rs.set_pair({0},{1});
+ auto children=rs.branch();
+ for(auto c:children) {
+  auto closing=dynamic_cast<SingleFlowDCRBlockChange *>(c);
+  check(closing && closing->type()==SingleFlowDCRBlockChange::eCloseArc,
+        "parent certificates: equality branch survived");delete c;
+ }
+
+ undo=rs.apply(&cheap,true);
+ check(rs.compute()==Solver::kOK && near(rs.get_true_ub(),1) && rs.get_lb()<=1,
+       "RABaX: sibling lost the cheaper solution");
+ rs.apply(undo); delete undo;
+
+ // A notification invalidates saved ancestors too, including when it arrives
+ // between a child's solve and its undo.
+ undo=rs.apply(&expensive,true); rs.compute();
+ blk.chg_cost(0.25,1);
+ rs.apply(undo); delete undo;
+ check(rs.compute()==Solver::kOK && rs.get_lb()<=0.25 &&
+       near(rs.get_true_ub(),0.25),
+       "RABaX: model modification restored a stale ancestor certificate");
+
+ // A reopening out of stack order enlarges the region without a matching
+ // saved parent, so it must discard the descendant's certificates.
+ rs.apply(&expensive); rs.apply(&cheap); rs.compute();
+ SingleFlowDCRBlockChange reopen(SingleFlowDCRBlockChange::eOpenArc,0);
+ rs.apply(&reopen);
+ check(rs.compute()==Solver::kOK && rs.get_lb()<=1 && near(rs.get_true_ub(),1),
+       "RABaX: arbitrary reopening kept an infeasible child's bound");
  blk.unregister_Solver(&rs);
 }
 
@@ -1947,6 +2251,7 @@ static void test_cut_budget( void )
  SingleFlowDCRBlock blk;
  load( blk , g );
  blk.register_Solver( &rs );
+ rs.set_par(rs.intInheritBounds,0); // exercise new cuts, not an already closed inherited gap
  for( int limit : { 1 , 2 , 3 } ) {
   check( rs.set_par( "intMaxCuts" , limit ) , "RelaxationSolver: cut name" );
   for( int run = 0 ; run < 2 ; ++run ) {
@@ -1964,6 +2269,88 @@ static void test_cut_budget( void )
  rs.compute();
  check( rs.getNumGeneratedCuts() == 0 , "RelaxationSolver: cached solve cut count" );
  blk.unregister_Solver( &rs );
+}
+
+static void test_adaptive_cut_budget()
+{
+ InspectRelaxation rs;
+ const auto initial=rs.int_par_str2idx("intInitialCuts");
+ check(initial==rs.intInitialCuts && rs.int_par_idx2str(initial)=="intInitialCuts" &&
+       rs.get_dflt_int_par(initial)==0,"adaptive cuts: parameter registration");
+ bool refused=false;
+ try { rs.set_par(initial,-1); }
+ catch(const std::invalid_argument &) { refused=true; }
+ check(refused,"adaptive cuts: accepted negative initial budget");
+ std::istringstream text(
+  "1\n1\nSFDCRBRelaxationSolver\n1\nComputeConfig\n"
+  "1\n2\nintInitialCuts 1\nintMaxCuts 8\n0\n0\n0\n0\n0\n*\n");
+ BlockSolverConfig cfg(text);
+ rs.set_ComputeConfig(cfg.get_SolverConfig(0));
+ check(rs.get_int_par(initial)==1 && rs.get_int_par(rs.intMaxCuts)==8,
+       "adaptive cuts: ComputeConfig values");
+
+ Net g=base_path();g.arc(0,2,4,2,1);
+ const double optimum=dcr_optimum(g);
+ DCRData data;fill(data,g);
+ BenBound solver;
+ solver.LoadProblem(g.n,g.m(),data.flow,data.links,data.nodes,g.MTU);
+ solver.setMaxCuts(1);solver.Solve();
+ check(solver.cutBudgetReached(),"adaptive cuts: initial exhaustion missing");
+ int previous=solver.getNumGeneratedCuts();
+ for(int cap : {2,4,8}) {
+  if(!solver.cutBudgetReached()) break;
+  solver.setMaxCuts(cap);solver.ContinueSolve();
+  check(solver.getNumGeneratedCuts()>=previous && solver.getNumGeneratedCuts()<=cap,
+        "adaptive cuts: continuation reset or exceeded cumulative budget");
+  check(solver.getLB()<=optimum+1e-5*std::max(1.0,optimum),
+        "adaptive cuts: continued master has invalid LB");
+  previous=solver.getNumGeneratedCuts();
+ }
+ solver.LoadProblem(g.n,g.m(),data.flow,data.links,data.nodes,g.MTU);
+ check(!solver.cutBudgetReached(),"adaptive cuts: stale resumable state after reload");
+ refused=false;
+ try { solver.ContinueSolve(); } catch(const std::logic_error &) { refused=true; }
+ check(refused,"adaptive cuts: resumed an unrelated instance");
+ solver.setMaxCuts(1);solver.Solve();
+ solver.setMaxCuts(2);
+ DCRDeadline expired(0);solver.setDeadline(&expired);
+ bool interrupted=false;
+ try { solver.ContinueSolve(); }
+ catch(const DCRDeadline::Expired &) { interrupted=true; }
+ check(interrupted && !solver.cutBudgetReached(),
+       "adaptive cuts: interrupted continuation remained resumable");
+ solver.setDeadline(nullptr);
+ solver.LoadProblem(g.n,g.m(),data.flow,data.links,data.nodes,g.MTU);
+ solver.Solve();
+ check(solver.getLB()<=optimum+1e-5*std::max(1.0,optimum),
+       "adaptive cuts: reload after interruption corrupted certificate");
+
+ SingleFlowDCRBlock blk;load(blk,g);blk.register_Solver(&rs);
+ rs.set_par(rs.intRefineSplits,0);
+ std::ostringstream log;rs.set_log(&log);
+ for(auto budgets : {std::pair<int,int>{1,8},{8,2},{0,2},{1,0},{0,0}}) {
+  rs.set_par(initial,budgets.first);rs.set_par(rs.intMaxCuts,budgets.second);
+  const int status=rs.compute();
+  check(status==Solver::kOK || status==Solver::kStopIter,
+        "adaptive cuts: solve failed");
+  check(rs.get_lb()<=optimum+1e-5*std::max(1.0,optimum),
+        "adaptive cuts: wrapper published invalid bound");
+  check(rs.get_int_par(initial)==budgets.first &&
+        rs.get_int_par(rs.intMaxCuts)==(budgets.second?budgets.second:Inf<int>()),
+        "adaptive cuts: temporary budget leaked into configuration");
+  if(budgets.second) check(rs.getNumGeneratedCuts()<=budgets.second,
+                          "adaptive cuts: ceiling exceeded");
+  const auto profile=log.str().substr(log.str().rfind("[node_profile]"));
+  check(profile.find(" cuts="+std::to_string(rs.getNumGeneratedCuts())+" ")!=std::string::npos,
+        "adaptive cuts: node log does not report actual cumulative cuts");
+ }
+ check(log.str().find("[adaptive_cuts]")!=std::string::npos,
+       "adaptive cuts: no escalation was exercised");
+ check(log.str().find("[cut_round]")!=std::string::npos &&
+       log.str().find(" cuts_added=")!=std::string::npos &&
+       log.str().find(" cuts_total=")!=std::string::npos,
+       "adaptive cuts: missing per-round cut counts");
+ blk.unregister_Solver(&rs);
 }
 
 static void test_shifted_certificate( void )
@@ -2131,13 +2518,20 @@ int main( void )
  test_block_change();
  test_relaxation_solver();
  test_cut_budget();
+ test_adaptive_cut_budget();
  test_time_budget();
  test_solve_guard();
  test_shifted_certificate();
  test_rabax_negative_cycles();
+ test_block_path_domain();
  test_rabax_fixed_rates();
+ test_routing_presolve();
  test_rabax_random_binary();
  test_rabax_refinement_tranches();
+ test_pdf_branch_disjunction();
+ test_rabax_active_delay_random();
+ test_incremental_reuse();
+ test_rabax_parent_certificates();
  test_block_pc_cuts();
 
  if( failures )

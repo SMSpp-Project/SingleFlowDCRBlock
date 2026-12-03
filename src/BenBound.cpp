@@ -393,6 +393,9 @@ double BenBound::cutEnvMin( int i )
  Q[ i ].lbCuts = Q[ i ].Cuts.size();   // what this reading was taken from
  Q[ i ].lbA = a;
  Q[ i ].lbB = b;
+ Q[i].lbValid = true;
+ Q[i].lbPm = Q[i].pCut.m; Q[i].lbPq = Q[i].pCut.q;
+ Q[i].lbMm = Q[i].mCut.m; Q[i].lbMq = Q[i].mCut.q;
 
  if( gma <= gpa ) {    // already rising at a: the minimum is a
   Q[ i ].lbArg = a;
@@ -689,11 +692,23 @@ void BenBound::DCRsetTimeLimit( long secs )
  * to the last solved Lagrangian subproblem is retrieved from lagSol via
  * getRSOLS(). */
 
+void BenBound::ContinueSolve()
+{
+ if(!f_cut_budget_reached || BenStat != OK ||
+    f_generated_cuts >= f_max_cuts)
+  throw std::logic_error("BenBound::ContinueSolve: raise an exhausted cut budget first");
+ f_continue_solve = true;
+ Solve();
+}
+
 void BenBound::Solve()
 {
+ const bool continuing = f_continue_solve;
+ f_continue_solve = false;
+ f_cut_budget_reached = false;
  checkDeadline();
  f_branch_result = {};
- resetGeneratedCuts();
+ if(!continuing) resetGeneratedCuts();
  int i , j;
  int Qsize;
  double approx;
@@ -728,13 +743,18 @@ void BenBound::Solve()
  // the search starts anew: Inizial() adds its cuts to those of Q[ 1 ],
  // which after an earlier search are valid on its first subinterval only,
  // and BestLB only ever rises [see LineSearch()]
- reset_search();
-
- Inizial();
- if(BenStat == Uncertified) return;
-
- applySeed();   // start from the cuts of an earlier solve, if asked to
- applyHint();   // start from the r_min of an earlier solve, if asked to
+ if(!continuing) {
+  reset_search();
+  Inizial();
+  if(BenStat == Uncertified) return;
+  applySeed();   // start from the cuts of an earlier solve, if asked to
+  applyHint();   // start from the r_min of an earlier solve, if asked to
+ }
+ else {
+  solvedflag = 0;
+  p = LineSearch();
+  approx = ApproxVal;
+ }
 
  //std::cout << "Inizial()" << std::endl;
 
@@ -755,6 +775,7 @@ void BenBound::Solve()
     if( f_generated_cuts >= f_max_cuts ) {
      p = LineSearch();
      approx = ApproxVal;
+     f_cut_budget_reached = true;
      break;
     }
     // for(int count_feas = Q[0].rmin; count_feas < Q[1].rmin; count_feas +=
@@ -1243,6 +1264,7 @@ void BenBound::Solve()
       // subintervals receive a copy. Never insert half a nonconvex pair.
       const int new_cuts = nonConvexflag ? 1 : 2;
       if( new_cuts > f_max_cuts - f_generated_cuts ) {
+       f_cut_budget_reached = true;
        p = LineSearch();
        approx = ApproxVal;
        break;
@@ -1582,6 +1604,49 @@ bool BenBound::oracle_failed()
  return true;
 }
 
+void BenBound::refresh_interval_bound(int i)
+{
+ // Recomputing the envelope minimum for every subinterval on every
+ // iteration is what makes LineSearch() quadratic: each call is linear
+ // in the cut list, both the list and the partition grow by one per
+ // iteration, and on a flow that runs to the iteration cap that is the
+ // whole running time. Nearly all of that work changes nothing.
+ //
+ // A cut added since the last reading can only raise this subinterval's
+ // envelope -- cuts are never removed -- so the reading stays a valid
+ // lower bound whatever happens, and the only question is whether it is
+ // still the tightest one. It cannot have moved unless one of the new
+ // cuts rises above the old reading AT THE POINT where it was taken, so
+ // checking the new cuts (and pCut/mCut, which are read alongside Cuts
+ // and can change without Cuts growing) at that single abscissa decides
+ // it in O( new cuts ) instead of O( all cuts ). A full recomputation
+ // then happens only where the answer can actually differ
+ const double a = Q[ i - 1 ].rmin , b = Q[ i ].rmin;
+ bool recompute = !Q[i].lbValid ||
+                  ( Q[ i ].lbA != a ) || ( Q[ i ].lbB != b ) ||
+                  Q[i].lbPm != Q[i].pCut.m || Q[i].lbPq != Q[i].pCut.q ||
+                  Q[i].lbMm != Q[i].mCut.m || Q[i].lbMq != Q[i].mCut.q ||
+                  ( Q[ i ].lbCuts > Q[ i ].Cuts.size() );
+
+ if( ! recompute ) {
+  const double x = Q[ i ].lbArg;
+  const double cur = Q[ i ].lbBound;
+
+  for( std::size_t k = Q[ i ].lbCuts ;
+       ( k < Q[ i ].Cuts.size() ) && ( ! recompute ) ; k++ )
+   if( Q[ i ].Cuts[ k ].q + Q[ i ].Cuts[ k ].m * x > cur )
+    recompute = true;
+
+  if( ! recompute )
+   Q[ i ].lbCuts = Q[ i ].Cuts.size();   // reading provably unchanged
+  }
+
+ if( recompute ) {
+  ++f_envelope_recomputations;
+  Q[ i ].lbBound = cutEnvMin( i );
+ } else ++f_envelope_cache_hits;
+}
+
 void BenBound::prepare_branch_result()
 {
  if( ! f_collect_branch_paths || BenStat != OK || f_branch_result.available )
@@ -1591,7 +1656,7 @@ void BenBound::prepare_branch_result()
  double candidate = rmin;
  double master_lb = Inf< double >();
  for( std::size_t i = 1 ; i < Q.size() ; ++i ) {
-  Q[ i ].lbBound = cutEnvMin( int( i ) );
+  refresh_interval_bound(int(i));
   if( std::isfinite( Q[ i ].lbBound ) && Q[ i ].lbBound < master_lb ) {
    master_lb = Q[ i ].lbBound;
    candidate = Q[ i ].lbArg;
@@ -1607,15 +1672,26 @@ void BenBound::evaluate_branch_candidate( double candidate , double master_bound
  if( ! f_collect_branch_paths || ( BenStat != OK ) ||
      ! std::isfinite( candidate ) || candidate <= 0 )
   return;
- lagSol.updrmin( candidate );
- lagSol.Solve();
- if(oracle_failed()) return;
- if( lagSol.getStatus() == DCRLagrangianSolver::OK &&
-     lagSol.getHeurVal() < HeurVal ) {
-  HeurVal = lagSol.getHeurVal();
-  HeurSOLUTION = lagSol.getHeurRSOLS();
+ const auto cached = f_probe_cache.find(candidate);
+ if(cached != f_probe_cache.end()) {
+  checkDeadline();
+  ++f_probe_cache_hits;
+  f_branch_result = cached->second;
+ } else {
+  lagSol.updrmin(candidate);
+  lagSol.Solve();
+  if(oracle_failed()) return;
+  if(lagSol.getStatus() == DCRLagrangianSolver::OK &&
+     lagSol.getHeurVal() < HeurVal) {
+   HeurVal = lagSol.getHeurVal();
+   HeurSOLUTION = lagSol.getHeurRSOLS();
   }
- capture_branch_result( candidate );
+  capture_branch_result(candidate);
+  if(f_branch_result.available && f_branch_result.local_converged)
+   f_probe_cache.emplace(candidate,f_branch_result);
+ }
+ // Bounds/primal quality can improve since the cached oracle evaluation.
+ f_branch_result.primal_value = HeurVal;
  f_branch_result.lower_bound = std::max( getLB() , master_bound );
  f_branch_result.dual_converged = f_branch_result.available &&
   f_branch_result.local_converged &&
@@ -2181,45 +2257,7 @@ int BenBound::LineSearch()
   // discarded it anyway, and the run then "proved" the suboptimal
   // incumbent 103410 optimal.)
   if( Q[ i ].branchedflag == 0 ) {
-   // Recomputing the envelope minimum for every subinterval on every
-   // iteration is what makes LineSearch() quadratic: each call is linear
-   // in the cut list, both the list and the partition grow by one per
-   // iteration, and on a flow that runs to the iteration cap that is the
-   // whole running time. Nearly all of that work changes nothing.
-   //
-   // A cut added since the last reading can only raise this subinterval's
-   // envelope -- cuts are never removed -- so the reading stays a valid
-   // lower bound whatever happens, and the only question is whether it is
-   // still the tightest one. It cannot have moved unless one of the new
-   // cuts rises above the old reading AT THE POINT where it was taken, so
-   // checking the new cuts (and pCut/mCut, which are read alongside Cuts
-   // and can change without Cuts growing) at that single abscissa decides
-   // it in O( new cuts ) instead of O( all cuts ). A full recomputation
-   // then happens only where the answer can actually differ
-   const double a = Q[ i - 1 ].rmin , b = Q[ i ].rmin;
-   bool recompute = ( Q[ i ].lbA != a ) || ( Q[ i ].lbB != b ) ||
-                    ( Q[ i ].lbCuts == 0 );
-
-   if( ! recompute ) {
-    const double x = Q[ i ].lbArg;
-    const double cur = Q[ i ].lbBound;
-
-    for( std::size_t k = Q[ i ].lbCuts ;
-         ( k < Q[ i ].Cuts.size() ) && ( ! recompute ) ; k++ )
-     if( Q[ i ].Cuts[ k ].q + Q[ i ].Cuts[ k ].m * x > cur )
-      recompute = true;
-
-    if( ! recompute )
-     if( ( Q[ i ].pCut.q + Q[ i ].pCut.m * x > cur ) ||
-         ( Q[ i ].mCut.q + Q[ i ].mCut.m * x > cur ) )
-      recompute = true;
-
-    if( ! recompute )
-     Q[ i ].lbCuts = Q[ i ].Cuts.size();   // reading provably unchanged
-    }
-
-   if( recompute )
-    Q[ i ].lbBound = cutEnvMin( i );
+   refresh_interval_bound(i);
    }
   // a fathomed subinterval keeps the lbBound it had when it was
   // fathomed, which was >= the HeurVal of that moment and hence >= the
@@ -2476,12 +2514,20 @@ void BenBound::Inizial()
     Q[ 1 ].inter =
      std::min( Q[ 1 ].rmin , myparam * Q[ 1 ].inter +
                              ( 1 - myparam ) * Q[ 1 ].rmin );
+    // At a capacity-boundary solution, repeated interpolation can stop
+    // one ulp below the only feasible endpoint. Test the endpoint itself
+    // when floating-point interpolation no longer advances.
+    if( Q[1].inter <= temppoint ) Q[1].inter = Q[1].rmin;
                // the left endpoint varies, the right one stays fixed at
                // Q[1].rmin (and rounding must not take the point past it)
 
     lagSol.updrmin( Q[ 1 ].inter );
     feas = lagSol.isFeasible();
     if(oracle_failed()) return;
+    if( feas != 0 && Q[1].inter == Q[1].rmin ) {
+     BenStat = Uncertified;
+     return; // conflicting endpoint evaluations cannot prove infeasibility
+    }
     counter++;
     //cout<<"searching multiple times?"<<endl;
     }
@@ -3195,6 +3241,10 @@ void BenBound::clean_up()
 
 void BenBound::reset_search( void )
 {
+ f_cut_budget_reached = false;
+ f_continue_solve = false;
+ f_probe_cache.clear();
+ f_probe_cache_hits = f_envelope_cache_hits = f_envelope_recomputations = 0;
  for( int i = 0 ; i < Q.size() ; i++ )
   Q[ i ].Cuts.clear();
  Q.clear();

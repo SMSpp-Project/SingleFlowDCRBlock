@@ -35,6 +35,7 @@
 #include "ChangeSolver.h"
 
 #include <atomic>
+#include <memory>
 
 /*--------------------------------------------------------------------------*/
 /*-------------------------- NAMESPACE & USING -----------------------------*/
@@ -53,40 +54,28 @@ namespace SMSpp_di_unipi_it
 /*--------------------------------------------------------------------------*/
 /*--------------------------- GENERAL NOTES --------------------------------*/
 /*--------------------------------------------------------------------------*/
-/// RelaxationSolver of a SingleFlowDCRBlock that branches on the arcs
-/** The relaxation of a node is solved by SingleFlowDCRBendersSolver, which
- * gives a lower bound on the cost of the flow and, when it finds one, a
- * routing that meets the deadline, i.e., a feasible solution of the true
- * problem [see has_true_var_solution()].
+/// RelaxationSolver for one simple source-to-sink path, branching by arc deletion.
+/** Every branch closes a different outgoing arc of the same vertex in each
+ * child. The children cover all simple paths even on cyclic graphs. No tree
+ * change can require x_a=1. Closures are local to the Solver, not the Block.
  *
- * On acyclic graphs a distinct master pair closes one outgoing arc per
- * child [see branch()]. Otherwise a binary x_a=0 / x_a=1 split covers the
- * parent, including circulations. The closing and requirement Changes (SingleFlowDCRBlockChange) are applied to the Solver and not to
- * the Block [see apply()], which then keeps the arcs out of every routing
- * at the next compute() [see arc_closed()]; the arcs closed or deleted in
- * the Block are kept out as well. A node in which the sink cannot be
- * reached from the source on the arcs left open is infeasible, and
- * compute() says so without running the Benders scheme at all.
+ * Capacity exclusions and binary flow-balance implications are node-local
+ * deductions. Implied ones are observations, never additional constraints in
+ * the shortest-path oracle. Model changes and undo recompute implications.
+ * Incumbents must be single simple paths; disconnected circulations and self
+ * loops are not admissible routings, even when their fixed costs are negative.
  *
- * Children first screen against a finite incumbent using interval bounds.
- * Warm multiplier hints are suspended during compute(), with the configured
- * option restored on exit.
+ * Children inherit independently certified interval bounds and compatible
+ * verified primal paths. Parent certificates are restored on matching undo.
+ * Model notifications invalidate the saved traversal state. Multiplier warm
+ * hints remain suspended during compute(), with the configured option restored.
  *
- * An open gap first uses the defining paths at BenBound's final master
- * candidate. If no distinct pair is available, refine_lb() bisects the
- * weakest interval and checks its lower endpoint with the ORIGINAL flow.
- * It stops as soon as that evaluation provides two distinct valid paths,
- * or a bound closes the node. Equal paths alone do not certify global
- * optimality. If neither closure nor a pair is obtained within the budget,
- * the complete binary fallback takes over. With intRoutingFallback=0,
- * compute() returns kStopIter instead. Fully fixed routings use a convex
- * rate solver, returning kLowPrecision if its primal/dual gap stays open.
- *
- * Node profiles report refine_enabled=1. [refine_profile] records
- * reason=branch_pair_found for early exits, or the bound/budget stop reason;
- * original-flow probes are timed separately from interval solves.
- * Records are identified by solver address and a local compute sequence
- * (run); timers are disabled when no log stream is set. */
+ * The master pair is tried first. If it remains unavailable after refinement
+ * and the configured cut budget, ordinary graph searches supply two paths and
+ * the same closing-arc disjunction. A unique simple path is solved directly by
+ * the certified convex rate solver. No coincidence of local paths alone closes
+ * a global gap. A genuinely unresolved numerical gap is returned as such.
+ */
 
 class SFDCRBRelaxationSolver : public SingleFlowDCRBendersSolver ,
                                public RelaxationSolver
@@ -134,14 +123,26 @@ public:
 
  using SingleFlowDCRBendersSolver::set_par;  // keep the other set_par()
 
- /// Refinement budgets are per tranche; zero intRefineSplits disables
+ /// Branching-refinement budgets are shared by all adaptive rounds of one
+ /// compute(); zero intRefineSplits disables
  /// splitting. intRefineStall=16 stops after consecutive nonimproving splits
- /// (zero disables this test). intRoutingFallback=1 enables binary branching.
- /// dblRefineTime=1 bounds a tranche between oracle calls; zero is unlimited.
- /// The heap survives unchanged-node computes and is invalidated by model
- /// notifications and applied/undone node Changes.
+ /// (zero disables this test). Deprecated intRoutingFallback accepts only 0.
+ /// dblRefineTime=1 bounds their combined refinement time; zero is unlimited.
+ /// Preliminary cutoff screening retains its separate small tranche.
+ /// intInheritBounds=1 retains certified interval bounds and verified primal
+ /// solutions down restrictions and restores the parent on a matching undo.
+ /// Model changes invalidate all saved certificates. Zero reproduces
+ /// fresh-node refinement.
+ /// intInitialCuts [0] starts the master with this many new cuts; intMaxCuts
+ /// is its ceiling. Zero means unlimited for BOTH parameters. The initial
+ /// budget is clamped to the ceiling and doubles if the node is open and
+ /// no legal distinct-path branching pair was found. At the user ceiling,
+ /// a topological pair can supply the same closing-arc disjunction.
+ /// Resumption keeps cuts
+ /// and counts them cumulatively. Both children always fix an arc to zero.
  enum { intRefineSplits = SingleFlowDCRBendersSolver::intMaxCuts + 1,
-        intRefineStall, intRoutingFallback, intLastRABaX };
+        intRefineStall, intRoutingFallback, intInheritBounds, intInitialCuts,
+        intLastRABaX };
  enum { dblRefineTime = Solver::dblLastAlgPar, dblLastRABaX };
  void set_par( idx_type par , int value ) override;
  idx_type get_num_int_par() const override { return intLastRABaX; }
@@ -199,7 +200,9 @@ public:
   * SingleFlowDCRBendersSolver::compute()] on it. Returns kInfeasible if the
   * sink cannot be reached from the source on the open arcs, or if the
   * scheme finds the node infeasible. Children with a finite incumbent
-  * first try an independent bound and may skip BenBound. Returns kError
+  * first try an independent bound and may skip BenBound. A compatible parent
+  * primal can avoid BenBound only when its global gap is certified closed.
+  * Returns kError
   * if the Block has no source or
   * no sink or if the scheme ends in error, kCutOff if the lower bound
   * reaches a finite dblUpCutOff, and kOK otherwise. */
@@ -270,9 +273,9 @@ public:
  /** Uses the defining paths at BenBound's final master candidate. Equal
   * paths are retained as a result, and compute() closes the node only
   * when its global bound meets the verified primal cost. If no distinct
-  * pair is available and the gap remains open, a complete binary split is
-  * used. The outgoing-pair split is restricted to acyclic graphs, where
-  * binary unit flows cannot contain circulations. */
+  * master pair is available, graph searches supply two simple paths and the
+  * same disjunction. Both children close different outgoing arcs of one vertex;
+  * this covers every simple path on cyclic as well as acyclic graphs. */
 
  std::vector< Change * > branch( void ) override;
 
@@ -282,6 +285,8 @@ public:
   * opens the arc for the Solver alone, the Block being left as it is, and
   * the next compute() solves the relaxation with it; with doUndo, the
   * returned Change brings the arc back to the state it had for the Solver.
+  * With intInheritBounds, restrictions inherit the current certified bounds;
+  * undoing the last restriction restores its saved parent certificate.
   * Any other Change is applied to the Block. */
 
  Change * apply( Change * chg , bool doUndo = false ) override;
@@ -336,9 +341,14 @@ protected:
 
  int f_refine_splits = 200; ///< maximum bisections per tranche
  int f_refine_stall = 16;   ///< consecutive nonimproving splits before branching
- int f_routing_fallback = 1; ///< complete binary branching when no path pair
  double f_refine_time = 1; ///< seconds per tranche, zero means no time limit
- std::vector< bool > v_required; ///< x_a=1 is a real restriction
+ // Deductions for the current node only, never stored as explicit Changes.
+ std::vector<bool> v_implied_closed, v_implied_used;
+ void clear_implications();
+ bool propagate_routing();
+ bool arc_implied_used(Index a) const {
+  return a<v_implied_used.size() && v_implied_used[a];
+ }
  bool f_terminal = false;
  SingleFlowDCRBlock::Vec_double f_terminal_x, f_terminal_r;
  OFValue f_terminal_cost = SMSpp_di_unipi_it::Inf< OFValue >();
@@ -346,13 +356,20 @@ protected:
                             SingleFlowDCRBlock::Vec_double & R,
                             bool heuristic = false ) override;
  bool solution_matches_node( bool heuristic );
- bool acyclic();
- bool routing_fixed();
- int solve_fixed_routing();
+ bool path_is_valid(const std::vector<int> & path);
+ bool routing_is_path(const SingleFlowDCRBlock::Vec_double & routing);
+ /// Unit path domain; the graph itself need not be acyclic.
+ bool path_pair_legal();
+ bool has_usable_path_pair();
+ enum class RoutingFix { None, UniquePath };
+ RoutingFix infer_fixed_routing(std::vector<bool> & routing);
+ int solve_fixed_routing(const std::vector<bool> & routing);
  void polish_solution();
 
  /// distinct paths cached by compute() for branch(), empty if none found
  std::vector< int > v_branch_plus , v_branch_minus;
+ std::vector<int> v_graph_plus, v_graph_minus;
+ bool f_topological_pair = false;
 
 /*--------------------------------------------------------------------------*/
 /*----------------------- PRIVATE PART OF THE CLASS ------------------------*/
@@ -360,11 +377,39 @@ protected:
 
 private:
 
+ int f_initial_cuts = 0;
+ // One branching-refinement budget across all adaptive master rounds.
+ int f_node_refine_splits = 0;
+ double f_node_refine_seconds = 0;
+
  double f_max_time = SMSpp_di_unipi_it::Inf< double >();
 
- struct BoundInterval { double a , b , lb; };
- /// Current node only: retain the interval heap between screening and fallback.
+ struct BoundInterval {
+  double a , b , lb;
+  bool stale = false; ///< inherited bound, not yet strengthened at this node
+ };
+ /// Covering heap; every inherited bound is on the original objective scale.
  std::vector< BoundInterval > v_bound_intervals;
+ struct CertificateFrame {
+  Index arc;
+  OFValue bound;
+  bool infeasible;
+  std::vector< BoundInterval > intervals;
+  struct Primal {
+   SingleFlowDCRBlock::Vec_double x , r;
+   OFValue cost;
+  };
+  std::shared_ptr< const Primal > primal;
+ };
+ /// Local traversal stack, independent of the driver's Change ownership.
+ std::vector< CertificateFrame > v_certificate_parents;
+ bool f_inherit_bounds = true;
+ std::atomic< std::size_t > f_model_revision{ 0 };
+ std::size_t f_certificate_model_revision = 0;
+ std::size_t f_inherited_intervals = 0;
+ /// Reuse oracle/vector workspace; LoadProblem resets every solution and cut.
+ DCRLagrangianSolver f_interval_solver;
+ std::shared_ptr< const CertificateFrame::Primal > f_saved_primal;
  std::size_t f_partition_revision = std::numeric_limits<std::size_t>::max();
  bool f_bound_only = true; ///< BenBound has not been solved for this node
 
@@ -383,8 +428,11 @@ private:
  /// Per-compute diagnostics; wall-clock timers are enabled only with f_log.
  struct Profile {
   double probe_seconds = 0 , refine_seconds = 0;
+  double propagation_seconds = 0;
   std::size_t probes = 0 , refine_calls = 0 , interval_solves = 0;
   std::size_t refine_splits = 0;
+  std::size_t interval_refreshes = 0;
+  bool reused_primal = false;
   std::size_t cache_hits = 0;
   std::size_t solution_checks = 0 , solution_cache_hits = 0;
  } f_profile;
@@ -393,6 +441,11 @@ private:
 /*--------------------------------------------------------------------------*/
 /*--------------------------- PRIVATE METHODS ------------------------------*/
 /*--------------------------------------------------------------------------*/
+
+ /// Drop saved bounds after a model notification, on the solver's thread.
+ void synchronize_certificates();
+ /// Save/inherit a restriction, restore its undo, or invalidate a relaxation.
+ void change_certificate( Index arc , bool restrict );
 
  /// use a distinct master pair or refine until the first pair is found
  /** Called by compute() before its final gap check. Refinement also stops
@@ -419,8 +472,10 @@ private:
   * branching probes: BenBound has not been solved on this node yet. Uses
   * 16 bisections before BenBound, extended by at most eight when the bound
   * is improving and close to the incumbent. max_splits limits an explicit
-  * pre-branch attempt; -1 uses the default budget. A positive max_seconds
-  * also limits each nested oracle, while preserving the node deadline. A
+  * pre-branch attempt; -1 uses the remaining per-node split allowance.
+  * Non-cutoff calls share both split and time allowances across adaptive
+  * rounds; cutoff screening retains its separate small budget.
+  * A positive max_seconds also limits each nested oracle, preserving the node deadline. A
   * split replaces its parent only after both children are certified; timeout
   * retains the complete covering heap and its last valid bound for
   * the later fallback, avoiding repeated interval solves. The least
