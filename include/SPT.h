@@ -49,6 +49,7 @@
 #include <limits>
 
 #include <vector>
+#include <memory>
 
 /*--------------------------------------------------------------------------*/
 /*------------------------------- CLASS SPT --------------------------------*/
@@ -124,6 +125,34 @@ public:
   double rstar; // not very useful in SP, but avoids a double check
                 // on input and output for the Lagrangian solution.
   };
+
+ /// Immutable exact trees at one fixed set of costs. Arc IDs survive the
+ /// renumbering of a reduced graph after deletions.
+ struct TreeState {
+  std::vector<double> distance;
+  std::vector<int> predecessor;
+  bool exact = false;
+ };
+ struct State {
+  int nodes = 0, source = -1, sink = -1;
+  std::vector<SPTLink> links;
+  std::vector<int> arc_ids;
+  TreeState forward, backward;
+ };
+ struct ReoptStats {
+  std::size_t fresh = 0, forward_repairs = 0, backward_repairs = 0;
+  std::size_t affected_nodes = 0, rejected = 0, cutoffs = 0;
+  std::size_t tree_builds = 0;
+  std::size_t detours = 0;
+  std::size_t partial_repairs = 0, repair_pruned = 0;
+ };
+ void setArcIds(const std::vector<int> & ids) { arc_ids = ids; }
+ void setWarmState(std::shared_ptr<const State> state) { warm_state=std::move(state); }
+ std::shared_ptr<const State> getState(bool backward = true);
+ const ReoptStats & getReoptStats() const { return reopt_stats; }
+ /// A surviving path is only an upper bound; it never replaces an SP solve.
+ void setCutoffPath(const std::vector<int> & path) { cutoff_path=path; }
+ double getDistance() const;
 
  /** @} ---------------------------------------------------------------------*/
 /*---------------------------- CONSTRUCTOR ---------------------------------*/
@@ -243,6 +272,19 @@ private:
  /// Links, turning what should be an O( out-degree ) step into an
  /// O( numLinks ) one repeated for every node dequeued
  std::vector< std::vector< int > > adjOut;
+ std::vector<int> arc_ids, predecessor_arc;
+ TreeState backward_tree;
+ bool forward_exact = false;
+ std::shared_ptr<const State> warm_state;
+ std::vector<int> cutoff_path;
+ ReoptStats reopt_stats;
+ bool repair_from(const State & state, bool backward, TreeState & result,
+                  std::vector<int> & path, std::size_t & affected,
+                  bool allow_cutoff = false);
+ bool try_repair();
+ bool try_cutoff();
+ std::vector<int> detour_path();
+ void ensure_forward_labels();
 
 /*--------------------------------------------------------------------------*/
  /// deep-copies links into the Links data member and (re)builds adjOut

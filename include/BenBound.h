@@ -60,6 +60,7 @@
 
 #include <vector>
 #include <unordered_map>
+#include "DCRAffineMaster.h"
 
 
 /*--------------------------------------------------------------------------*/
@@ -252,6 +253,8 @@ public:
   double lo = 0;                 ///< left endpoint of the first subinterval
   std::vector< double > hi;      ///< right endpoint of each subinterval
   std::vector< std::vector< DCRLagrangianSolver::LinearCut > > cuts;
+  bool certified = false;
+  std::vector<DCRAffineMaster::Cut> affine_pool;
                                  ///< the cuts of each subinterval
 
   bool empty( void ) const { return( hi.empty() ); }
@@ -582,10 +585,21 @@ public:
 /*--------------------------------------------------------------------------*/
 
 protected:
+ void setNodeReoptimization(bool on) { lagSol.setReoptimization(on); }
+ std::shared_ptr<const DCRLagrangianSolver::RestartMemory> getLagrangianMemory() const {
+  return lagSol.getRestartMemory();
+ }
+ void setLagrangianMemory(std::shared_ptr<const DCRLagrangianSolver::RestartMemory> memory) {
+  lagSol.setRestartMemory(std::move(memory));
+ }
+ DCRLagrangianSolver::RestartStats getLagrangianStats() const { return lagSol.getRestartStats(); }
+ struct RecoveryStats { std::size_t attempts=0,capacity_candidates=0,relocations=0,grid_probes=0; };
+ RecoveryStats getRecoveryStats() const {return f_recovery_stats;}
 
  /// paths observed by an existing Lagrangian solve of the current instance
  struct BranchPaths {
   double rmin = 0 , value = 0 , lower_bound = 0;
+  double multiplier = 0, dual_upper = std::numeric_limits<double>::max();
   double primal_value = std::numeric_limits< double >::max();
   bool available = false , local_converged = false , dual_converged = false;
   std::vector< int > plus , minus;
@@ -605,6 +619,16 @@ protected:
 
  /// Result at the final master candidate; convergence is certified by bounds.
  const BranchPaths & branch_result() const { return( f_branch_result ); }
+ /// Original-flow point oracle for a certified master owned by the caller.
+ /// These operations never initialize or refine the legacy partition Q.
+ void begin_point_master();
+ void publish_point_master(double lower,double candidate);
+ void restore_point_sample(const BranchPaths & sample) {f_branch_result=sample;}
+ double point_multiplier() const {return lagSol.currentMultiplier();}
+ std::optional<double> feasible_master_rate(double lo,double hi) const {
+  return lagSol.feasibleRateCandidate(lo,hi);
+ }
+ void count_certified_cut() {++f_generated_cuts;}
 
  /// Build the defining pair only when the relaxation still needs to branch.
  /// Reuses the final partition and leaves the primary primal routing intact.
@@ -620,6 +644,8 @@ protected:
 /*--------------------------------------------------------------------------*/
 private:
  bool oracle_failed();
+ bool recover_candidate(int & interval,int probes);
+ RecoveryStats f_recovery_stats;
  bool f_collect_branch_paths = false;
  int f_max_cuts = std::numeric_limits< int >::max();
  int f_generated_cuts = 0;
@@ -699,6 +725,7 @@ private:
  std::vector< SubInterval > Q;    //subintervals of V considered.
 
  CutMemory seedMem;      ///< the cuts seedCuts() has accepted
+ std::vector<DCRAffineMaster::Cut> inherited_affine_pool;
  bool hasSeed = false;   ///< whether there are cuts to start the next Solve()
                          ///< from
 

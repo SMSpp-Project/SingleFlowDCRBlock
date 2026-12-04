@@ -169,6 +169,7 @@ void BenBound::LoadProblem( int nnodes , int nlinks , DCR::DCRFlow flow ,
  f_branch_result = {};
  resetGeneratedCuts();
  hasSeed = false;   // cuts to start from are about another instance
+ inherited_affine_pool.clear();
 
  numNodes = nnodes;
  numLinks = nlinks;
@@ -196,6 +197,7 @@ void BenBound::LoadProblem( DCR::DCRFlow flow )
  resetGeneratedCuts();
  int i;
  hasSeed = false;
+ inherited_affine_pool.clear();
 
  reset_search();
 
@@ -277,10 +279,12 @@ void BenBound::capture_branch_result( double z )
  BranchPaths pair;
  pair.rmin = z;
  pair.value = lagSol.getObjVal();
+ pair.multiplier=lagSol.currentMultiplier();pair.dual_upper=lagSol.getInterVal();
  pair.lower_bound = getLB();
  pair.primal_value = HeurVal;
  f_branch_result.rmin = pair.rmin;
  f_branch_result.value = pair.value;
+ f_branch_result.multiplier=pair.multiplier;f_branch_result.dual_upper=pair.dual_upper;
  f_branch_result.lower_bound = pair.lower_bound;
  f_branch_result.primal_value = pair.primal_value;
  if( ! lagSol.getBranchPaths( pair.plus , pair.minus ) ||
@@ -797,7 +801,6 @@ void BenBound::Solve()
     degenerateSplit = false;
 
     bool is_feas;
-    double Qnew;
 
     lagSol.updrmin(
      Q[ p ].inter ); //let the new candidate show us its potential :)
@@ -832,23 +835,8 @@ void BenBound::Solve()
 
     if( lgstat == 1 ) {
      // a feasible point in the same subinterval, for the same reason
-
-     for( int i = 0 ; i < 1000 ; i++ ) {
-
-      Qnew = ( i * ( Q[ p ].rmin - Q[ p - 1 ].rmin ) / 1000 ) +
-             Q[ p - 1 ].rmin;
-
-      lagSol.updrmin( Qnew );
-      lagSol.Solve();
-      if(oracle_failed()) return;
-      counter_ite_Lag += lagSol.getNumIte();
-      lgstat = lagSol.getStatus();
-
-      if( lgstat == 0 ) {
-       break;
-       }
-      }
-     Q[ p ].inter = Qnew;
+     if(!recover_candidate(p,1000))return;
+     lgstat=lagSol.getStatus();
      }
 
 
@@ -935,28 +923,7 @@ void BenBound::Solve()
      // staying inside the subinterval keeps Q sorted, which relocating
      // anywhere in the whole window would not
      if( lagSol.getStatus() != 0 ) {
-      const double lft = Q[ p - 1 ].rmin;
-      const double rgt = Q[ p ].rmin;
-      const int nprobe = 200;
-
-      for( int k = 0 ; k <= nprobe ; k++ ) {
-       const double cand = lft + ( k * ( rgt - lft ) ) / nprobe;
-
-       lagSol.updrmin( cand );
-       const bool oracle_infeasible = lagSol.isFeasible();
-       if(oracle_failed()) return;
-       if( ! oracle_infeasible )  // cheap test first: a full Solve()
-        continue;                   // at every probe would be far dearer
-
-       lagSol.Solve();
-       if(oracle_failed()) return;
-       counter_ite_Lag += lagSol.getNumIte();
-
-       if( lagSol.getStatus() == 0 ) {
-        Q[ p ].inter = cand;
-        break;
-        }
-       }
+      if(!recover_candidate(p,200))return;
       }
 
      lgstat = lagSol.getStatus();
@@ -1589,6 +1556,50 @@ void BenBound::Solve()
 
  }
 
+bool BenBound::recover_candidate(int & interval,int probes)
+{
+ ++f_recovery_stats.attempts;
+ const double lo=Q[interval-1].rmin,hi=Q[interval].rmin;
+ auto solve=[&](double candidate,int target) {
+  checkDeadline();lagSol.updrmin(candidate);lagSol.Solve();
+  counter_ite_Lag+=lagSol.getNumIte();
+  if(oracle_failed())return false;
+  if(lagSol.getStatus()!=DCRLagrangianSolver::OK)return false;
+  if(interval!=target)++f_recovery_stats.relocations;
+  interval=target;Q[target].inter=candidate;Q[target].solflag=0;
+  Q[target].branchedflag=0;Q[target].infeasflag=0;return true;
+ };
+ if(const auto candidate=lagSol.feasibleRateCandidate(lo,hi)) {
+  ++f_recovery_stats.capacity_candidates;
+  if(solve(*candidate,interval))return true;
+  if(BenStat==Uncertified)return false;
+ }
+ // The selected piece can be entirely infeasible while another piece is
+ // feasible. Relocate BOTH the candidate and its interval index so new
+ // cuts are never attached to the wrong side of a partition breakpoint.
+ if(const auto candidate=lagSol.feasibleRateCandidate(Q.front().rmin,Q.back().rmin)) {
+  ++f_recovery_stats.capacity_candidates;
+  auto target=std::lower_bound(Q.begin()+1,Q.end(),*candidate,
+              [](const auto & piece,double point){return piece.rmin<point;});
+  if(target!=Q.end() && solve(*candidate,int(target-Q.begin())))return true;
+  if(BenStat==Uncertified)return false;
+ }
+ // Conservative fallback if the capacity search cannot propose a point.
+ // Historical isFeasible(): true means INFEASIBLE. Never skip a feasible
+ // probe or consume stale labels/rates after unsuccessful recovery.
+ for(int k=0;k<=probes;++k) {
+  ++f_recovery_stats.grid_probes;
+  const double candidate=lo+(hi-lo)*double(k)/probes;
+  lagSol.updrmin(candidate);
+  const bool infeasible=lagSol.isFeasible();
+  if(oracle_failed())return false;
+  if(infeasible)continue;
+  if(solve(candidate,interval))return true;
+  if(BenStat==Uncertified)return false;
+ }
+ BenStat=Uncertified;f_branch_result={};return false;
+}
+
 // A failed oracle cannot certify infeasibility or supply cuts/primal data.
 bool BenBound::oracle_failed()
 {
@@ -1699,6 +1710,20 @@ void BenBound::evaluate_branch_candidate( double candidate , double master_bound
    eps * std::max( 1.0 , std::abs( f_branch_result.value ) );
 }
 
+void BenBound::begin_point_master()
+{
+ BenStat=OK;
+ rmin=std::max({Flow.rate,Flow.burst/Flow.deadline,MTU/Flow.deadline});
+ if(SOLUTION.size()!=std::size_t(numLinks))SOLUTION.assign(numLinks,0);
+ if(HeurSOLUTION.size()!=std::size_t(numLinks))HeurSOLUTION.assign(numLinks,0);
+}
+
+void BenBound::publish_point_master(double lower,double candidate)
+{
+ BestLB=ApproxVal=lower;rmin=candidate;
+ BestUB=HeurVal;
+}
+
 /*--------------------------------------------------------------------------*/
 /*--------------------------- REUSE OF THE CUTS ----------------------------*/
 /*--------------------------------------------------------------------------*/
@@ -1729,11 +1754,37 @@ BenBound::CutMemory BenBound::getCutMemory() const
  for( int i = 0 ; i < numNodes ; ++i )
   mem.nodeDelay.push_back( Nodes[ i ].delay );
 
- mem.lo = Q[ 0 ].rmin;
- for( std::size_t i = 1 ; i < Q.size() ; ++i ) {
-  mem.hi.push_back( Q[ i ].rmin );
-  mem.cuts.push_back( Q[ i ].Cuts );
+ // The old path-tangent cuts are useful candidate hints but can overestimate
+ // d on nonconvex pieces. Export only interval-certified affine minorants.
+ // Cover the ENTIRE rate domain, including ranges trimmed by initialization.
+ const double lo=std::max({Flow.rate,Flow.burst/Flow.deadline,MTU/Flow.deadline});
+ double hi=lo;
+ for(int a=0;a<numLinks;++a) hi=std::max(hi,Links[a].capacity);
+ mem.lo=lo;mem.certified=true;mem.affine_pool=inherited_affine_pool;
+ std::vector<double> endpoints{lo,hi};
+ for(const auto & interval:Q) if(interval.rmin>lo && interval.rmin<hi) endpoints.push_back(interval.rmin);
+ for(const auto & cut:inherited_affine_pool) {
+  if(cut.lo>lo && cut.lo<hi) endpoints.push_back(cut.lo);
+  if(cut.hi>lo && cut.hi<hi) endpoints.push_back(cut.hi);
+ }
+ std::sort(endpoints.begin(),endpoints.end());
+ endpoints.erase(std::unique(endpoints.begin(),endpoints.end()),endpoints.end());
+ if(endpoints.size()==1) endpoints.push_back(hi);
+ const double multiplier=std::max(0.0,lagSol.currentMultiplier());
+ for(std::size_t k=1;k<endpoints.size();++k) {
+  const double a=endpoints[k-1],b=endpoints[k];
+  auto cut=DCRAffineMaster::build(a,b,a+(b-a)/2,multiplier,Flow,MTU,
+           std::span<const DCR::DCRLink>(Links,numLinks),
+           std::span<const DCR::DCRNode>(Nodes,numNodes),getDeadline());
+  if(cut) mem.affine_pool.push_back(*cut);
+  mem.hi.push_back(b);mem.cuts.emplace_back();
+  for(const auto & c:mem.affine_pool) if(c.lo<=a && c.hi>=b) {
+   const long double intercept=static_cast<long double>(c.value)-static_cast<long double>(c.slope)*c.anchor;
+   const long double scale=std::max({1.0L,std::abs(intercept),std::abs(static_cast<long double>(c.slope)*b)});
+   const double q=DCRCertificate::down(double(intercept-64*std::numeric_limits<double>::epsilon()*scale));
+   mem.cuts.back().push_back({c.slope,q});
   }
+ }
  return( mem );
  }
 
@@ -1743,7 +1794,7 @@ bool BenBound::seedCuts( const CutMemory & mem )
 {
  hasSeed = false;
 
- if( mem.empty() || ( Links == 0 ) || ( Nodes == 0 ) )
+ if( !mem.certified || mem.empty() || ( Links == 0 ) || ( Nodes == 0 ) )
   return( false );
 
  // the same instance, save for the capacities...
@@ -1777,6 +1828,7 @@ bool BenBound::seedCuts( const CutMemory & mem )
    return( false );
 
  seedMem = mem;
+ inherited_affine_pool=mem.affine_pool;
  hasSeed = true;
  return( true );
  }

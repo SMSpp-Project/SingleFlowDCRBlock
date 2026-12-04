@@ -140,8 +140,11 @@ public:
  /// a topological pair can supply the same closing-arc disjunction.
  /// Resumption keeps cuts
  /// and counts them cumulatively. Both children always fix an arc to zero.
+ /// intNodeReopt [1] uses one persistent certified master, validated multiplier
+ /// restart, parent state/valid fathoming flags and exact fixed-cost SPT repair.
  enum { intRefineSplits = SingleFlowDCRBendersSolver::intMaxCuts + 1,
         intRefineStall, intRoutingFallback, intInheritBounds, intInitialCuts,
+        intNodeReopt,
         intLastRABaX };
  enum { dblRefineTime = Solver::dblLastAlgPar, dblLastRABaX };
  void set_par( idx_type par , int value ) override;
@@ -331,9 +334,8 @@ protected:
 
  OFValue f_UpCutOff = SMSpp_di_unipi_it::Inf< OFValue >(); ///< dblUpCutOff
 
- /// the middle point of the r_min interval that gives the lower bound
- /** Set by the fallback refine_lb(), 0 if it has not been run;
-  * retained for refinement diagnostics. */
+ /// minimizer of the certified model on the interval giving the bound
+ /** The legacy refinement path retains its interval midpoint instead. */
 
  double f_zstar = 0;
 
@@ -370,6 +372,8 @@ protected:
  std::vector< int > v_branch_plus , v_branch_minus;
  std::vector<int> v_graph_plus, v_graph_minus;
  bool f_topological_pair = false;
+ /// Read-only partition view for derived policies and diagnostics.
+ const auto & certified_partition() const {return v_bound_intervals;}
 
 /*--------------------------------------------------------------------------*/
 /*----------------------- PRIVATE PART OF THE CLASS ------------------------*/
@@ -387,7 +391,18 @@ private:
  struct BoundInterval {
   double a , b , lb;
   bool stale = false; ///< inherited bound, not yet strengthened at this node
+  std::shared_ptr<const DCRAffineMaster::Pool> cuts;
+  double arg=0;
+  bool fathomed=false;
+  double fathomed_cutoff=SMSpp_di_unipi_it::Inf<double>();
+  std::shared_ptr<const BenBound::BranchPaths> sample;
+  std::shared_ptr<const std::vector<int>> route;
  };
+ BoundInterval certify_interval(double a,double b,
+                         std::shared_ptr<const DCRAffineMaster::Pool> inherited={},
+                         bool add_cut=true);
+ struct MasterResult { int status;const char * reason; };
+ MasterResult run_certified_master(int ceiling,int & budget,int & rounds);
  /// Covering heap; every inherited bound is on the original objective scale.
  std::vector< BoundInterval > v_bound_intervals;
  struct CertificateFrame {
@@ -400,10 +415,13 @@ private:
    OFValue cost;
   };
   std::shared_ptr< const Primal > primal;
+  std::shared_ptr<const DCRLagrangianSolver::RestartMemory> lagrangian,interval_oracle;
  };
  /// Local traversal stack, independent of the driver's Change ownership.
  std::vector< CertificateFrame > v_certificate_parents;
  bool f_inherit_bounds = true;
+ bool f_node_reopt = true;
+ std::shared_ptr<const DCRLagrangianSolver::RestartMemory> f_saved_lagrangian,f_saved_interval;
  std::atomic< std::size_t > f_model_revision{ 0 };
  std::size_t f_certificate_model_revision = 0;
  std::size_t f_inherited_intervals = 0;
@@ -430,6 +448,8 @@ private:
   double probe_seconds = 0 , refine_seconds = 0;
   double propagation_seconds = 0;
   std::size_t probes = 0 , refine_calls = 0 , interval_solves = 0;
+  std::size_t affine_cuts = 0;
+  std::size_t master_steps=0,reused_samples=0,retained_fathomed=0,reactivated=0;
   std::size_t refine_splits = 0;
   std::size_t interval_refreshes = 0;
   bool reused_primal = false;

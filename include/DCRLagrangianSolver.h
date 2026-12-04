@@ -44,6 +44,7 @@
 #include "SPT.h"
 
 #include <vector>
+#include <optional>
 
 
 /*--------------------------------------------------------------------------*/
@@ -200,6 +201,43 @@ public:
   double m; ///< slope of the cut (the delay slack beta)
   double q; ///< intercept of the cut (the routing cost alpha)
   };
+
+ struct CachedPath { std::vector<int> arcs; std::vector<double> rates; };
+ struct CachedPoint {
+  double z=0,lambda=0;
+  bool hasP=false,hasM=false;
+  bool intermediate=false;
+  CachedPath p,m;
+  std::shared_ptr<const SPT::State> tree;
+ };
+ struct RestartMemory { std::vector<CachedPoint> points; std::vector<double> key; };
+ struct RestartStats {
+  std::size_t solves=0,restarts=0,up=0,down=0,filtered=0;
+  std::size_t feasibility_checks=0,feasibility_rejections=0;
+  std::size_t cache_models=0,without_zero=0,warm_fallbacks=0,intermediate_cuts=0;
+  std::size_t floor_majorants=0;
+  std::size_t partial_repairs=0,repair_pruned=0;
+  std::size_t spt=0,forward_repairs=0,backward_repairs=0,cutoffs=0,tree_builds=0,detours=0;
+ };
+ void setReoptimization(bool on) {
+  if(on!=reopt_enabled) {warmPts.clear();warmKey.clear();labels_pending=false;}
+  reopt_enabled=on;
+ }
+ bool reoptimizationEnabled() const { return reopt_enabled; }
+ std::shared_ptr<const RestartMemory> getRestartMemory() const {
+  return std::make_shared<RestartMemory>(RestartMemory{warmPts,warmKey});
+ }
+ void setRestartMemory(std::shared_ptr<const RestartMemory> memory) {
+  if(memory) {warmPts=memory->points;warmKey=memory->key;}
+  else {warmPts.clear();warmKey.clear();}
+ }
+ RestartStats getRestartStats() const {
+  auto result=restart_stats;result.tree_builds=spt.getReoptStats().tree_builds;
+  result.detours=spt.getReoptStats().detours;
+  result.partial_repairs=spt.getReoptStats().partial_repairs;
+  result.repair_pruned=spt.getReoptStats().repair_pruned;return result;
+ }
+ double currentMultiplier() const { return lambda; }
 
 /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -*/
  /// a saved cut together with the rate solution that generated it
@@ -435,6 +473,10 @@ public:
   *         (possibly requiring further line-search iterations) exists */
 
  bool isFeasible();
+ /// Propose a feasible rate inside [lo,hi], without changing solver state.
+ /// A missing candidate is NOT an infeasibility certificate. The caller
+ /// must run Solve() at the returned point before consuming any witnesses.
+ std::optional<double> feasibleRateCandidate(double lo,double hi) const;
 
 /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -*/
  /// checks whether lambda = 0 is already the optimal Lagrangian multiplier
@@ -782,22 +824,19 @@ protected:
 
 
  /// a path with the rate it carries on each of its arcs (original indices)
- struct WarmPair
- {
-  std::vector< int > arcs;
-  std::vector< double > rates;
-  };
+ using WarmPair=CachedPath;
 
  /// the critical pairs found at one value of r_min, see setWarmStart()
- struct WarmPoint
- {
-  double z = 0;
-  double lambda = 0;
-  bool hasP = false , hasM = false;
-  WarmPair p , m;
-  };
+ using WarmPoint=CachedPoint;
 
  bool warmOn = false;
+ bool reopt_enabled = false;
+ bool labels_pending = false;
+ RestartStats restart_stats;
+ std::vector<std::vector<int>> sp_cutoff_routes;
+ void solve_reoptimized();
+ void remember_trial(bool positive);
+ const WarmPoint * nearest_restart() const;
  bool collectBranchPaths = false;
  std::vector< int > branchP , branchM;
  std::vector< double > branchRatesP , branchRatesM;

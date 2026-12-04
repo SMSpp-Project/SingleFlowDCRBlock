@@ -101,10 +101,13 @@ smspp_keep_module(${modName})
 target_sources(${modName} PRIVATE
         src/BenBound.cpp
         src/DCRLagrangianSolver.cpp
+        src/DCRReoptimization.cpp
         src/DCR_SPT.cpp
         src/MultiFlowDCRBlock.cpp
         src/SFDCRBRelaxationSolver.cpp
+        src/SFDCRCertifiedMaster.cpp
         src/SPT.cpp
+        src/SPTReoptimization.cpp
         src/SingleFlowDCRBendersSolver.cpp
         src/SingleFlowDCRBlock.cpp)
 

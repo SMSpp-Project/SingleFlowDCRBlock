@@ -153,6 +153,7 @@ SPT::Status SPT::getStatus()
 
 std::vector< double > SPT::getLabel()
 {
+ ensure_forward_labels();
  return( DualSol );
  }
 
@@ -180,6 +181,8 @@ void SPT::Solve()
  DualSol.clear();
  nhops = 0;
  stat = Error;
+ forward_exact=false;
+ backward_tree={};
  try {
   checkDeadline();
   if(numNodes <= 0 || s < 0 || s >= numNodes || t < 0 || t >= numNodes ||
@@ -187,6 +190,9 @@ void SPT::Solve()
   for(const auto & e : Links)
    if(e.startnode < 0 || e.startnode >= numNodes ||
       e.endnode < 0 || e.endnode >= numNodes || !std::isfinite(e.cost)) return;
+  if(try_repair()) return;
+  if(try_cutoff()) return;
+  ++reopt_stats.fresh;
 
   const double inf = Inf<double>();
   std::vector<double> distance(numNodes,inf);
@@ -263,6 +269,8 @@ void SPT::Solve()
   Sol.assign(reverse.rbegin(),reverse.rend());
   nhops = int(Sol.size());
   DualSol = std::move(distance);
+  predecessor_arc=std::move(previousArc);
+  forward_exact=true;
   stat = OK;
  } catch(const DCRDeadline::Expired &) {
   stat = Interrupted;
@@ -322,6 +330,8 @@ void SPT::clean_up()
  //cout<<"DualSol"<<endl;
  DualSol.clear();
  adjOut.clear();
+ arc_ids.clear();predecessor_arc.clear();backward_tree={};
+ forward_exact=false;warm_state.reset();cutoff_path.clear();
  }
 
 

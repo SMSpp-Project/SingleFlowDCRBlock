@@ -297,6 +297,32 @@ void DCRLagrangianSolver::openArcs( int * arcs , int na )
 // full problem would produce.
 bool DCRLagrangianSolver::isFeasible( void )
 {
+ if(reopt_enabled && rmin>0) {
+  ++restart_stats.feasibility_checks;
+  checkDeadline();setReducedGraph();
+  std::vector<SPT::SPTLink> delay;
+  for(int a=0;a<cardRedGraph;++a) {
+   const auto & e=RedGraLinks[a];
+   delay.push_back({e.startnode,e.endnode,MTU/e.capacity+MTU/e.speed+e.delay+
+                    Nodes[e.startnode].delay,0});
+  }
+  SPT feasibility;feasibility.setDeadline(getDeadline());
+  feasibility.LoadProblem(numNodes,cardRedGraph,delay,Flow.sourcenode,Flow.sinknode);
+  feasibility.Solve();
+  const long double d=static_cast<long double>(feasibility.getDistance())+
+                      static_cast<long double>(Flow.burst)/rmin;
+  const long double reserve=128*std::numeric_limits<double>::epsilon()*(numNodes+numLinks+1)*
+                            std::max({1.0L,std::abs(d),std::abs(static_cast<long double>(Flow.deadline))});
+  if(feasibility.getStatus()==SPT::Infeasible ||
+     (feasibility.getStatus()==SPT::OK && d-reserve>Flow.deadline)) {
+   lagstat=Infeasible;inizialflag=solvedflag=0;labels_pending=false;
+   ++restart_stats.feasibility_rejections;
+   // Historical API: ZERO means feasible, ONE means infeasible.
+   return true;
+  }
+  // Keep the legacy initialization for feasible and rounded-boundary
+  // points: callers also consume its cuts, labels and rate witnesses.
+ }
  Inizial();
 
  inizialflag = 1; //signals that the problem has already been initialized,
@@ -489,6 +515,7 @@ double DCRLagrangianSolver::getObjVal( void )
 
 std::vector< double > DCRLagrangianSolver::getSPLabels( void )
 {
+ if(labels_pending) { SPLabels=spt.getLabel();labels_pending=false; }
  return( SPLabels );
  }
 
@@ -646,6 +673,7 @@ void DCRLagrangianSolver::DCRsetTimeLimit( long secs )
 
 void DCRLagrangianSolver::Solve( void )
 {
+ if(reopt_enabled) { solve_reoptimized();return; }
  checkDeadline();
  int i;
  int opt = 1; //signals whether Reopt() has replaced the initialization
@@ -1503,8 +1531,26 @@ void DCRLagrangianSolver::setReducedGraph()
        {
          ComplGraph[h] = i;
          h++;
-       }*/
+      }*/
   }
+ sp_cutoff_routes.clear();
+ if(reopt_enabled) {
+  std::vector<int> local(numLinks,-1);
+  for(int a=0;a<cardRedGraph;++a)local[RedGraPos[a]]=a;
+  for(const auto & p:warmPts) for(const auto * w:{&p.p,&p.m}) {
+   int vertex=Flow.sourcenode;std::vector<int> path;
+   for(int a:w->arcs) {
+    if(a<0 || a>=numLinks || local[a]<0 || Links[a].startnode!=vertex) {path.clear();break;}
+    path.push_back(local[a]);vertex=Links[a].endnode;
+   }
+   // Rates distinguish lambda cuts, but not shortest-path cutoffs. Map
+   // and deduplicate the route ONCE per reduced graph, outside the often
+   // very long multiplier search used by feasibility initialization.
+   if(!path.empty() && vertex==Flow.sinknode &&
+      std::find(sp_cutoff_routes.begin(),sp_cutoff_routes.end(),path)==sp_cutoff_routes.end())
+    sp_cutoff_routes.push_back(std::move(path));
+  }
+ }
  }
 
 /*--------------------------------------------------------------------------*/
@@ -1561,6 +1607,8 @@ void DCRLagrangianSolver::setSPTcosts()
 void DCRLagrangianSolver::clean_up()
 {
  int i;
+ labels_pending=false;
+ sp_cutoff_routes.clear();
 
  if( Links != 0 ) {
   delete[] Links;
@@ -1602,7 +1650,7 @@ void DCRLagrangianSolver::clean_up()
 
 void DCRLagrangianSolver::capturePair( bool positive )
 {
- if( ! warmOn && ! collectBranchPaths )
+ if( ! warmOn && ! collectBranchPaths && !reopt_enabled )
   return;
 
  // the last shortest path solve is the one the cut being stored comes from
@@ -1620,7 +1668,7 @@ void DCRLagrangianSolver::capturePair( bool positive )
   ( positive ? branchRatesP : branchRatesM ) = w.rates;
   }
 
- if( ! warmOn )
+ if( ! warmOn && !reopt_enabled )
   return;
 
  if( positive ) {
@@ -1670,18 +1718,22 @@ bool DCRLagrangianSolver::evalPair( const WarmPair & w , double & alpha ,
 {
  alpha = 0;
  beta = Flow.burst / rmin - Flow.deadline;
+ if(w.arcs.size()!=w.rates.size() || w.arcs.empty()) return false;
+ std::vector<bool> seen(numNodes,false);int vertex=Flow.sourcenode;
  for( std::size_t k = 0 ; k < w.arcs.size() ; ++k ) {
   const int a = w.arcs[ k ];
   if( ( a < 0 ) || ( a >= numLinks ) )
    return( false );
-  const double r = std::max( w.rates[ k ] , rmin );
-  if( ! ( r > 0 ) )
+  const double r = w.rates[k];
+  if(!(r>0) || r<rmin || r>ModCaps[a] || Links[a].startnode!=vertex ||
+     vertex<0 || vertex>=numNodes || seen[vertex])
    return( false );
+  seen[vertex]=true;vertex=Links[a].endnode;
   alpha += Links[ a ].cost * r + Links[ a ].fixed;
   beta += MTU / r + MTU / Links[ a ].speed + Links[ a ].delay +
           Nodes[ Links[ a ].startnode ].delay;
   }
- return( std::isfinite( alpha ) && std::isfinite( beta ) );
+ return( vertex==Flow.sinknode && std::isfinite( alpha ) && std::isfinite( beta ) );
  }
 
 /*--------------------------------------------------------------------------*/
@@ -1719,6 +1771,12 @@ void DCRLagrangianSolver::recordWarm( void )
  WarmPoint w;
  w.z = rmin;
  w.lambda = lambda;
+ if(reopt_enabled) {
+  w.tree=spt.getState(true);
+  // Keep the bounded path/rate pool, but only the LAST oracle's trees.
+  // Ancestor snapshots retain their own immutable tree through shared_ptr.
+  for(auto & old:warmPts) old.tree.reset();
+ }
  w.hasP = hasPPair;
  w.hasM = hasMPair;
  if( hasPPair )
@@ -1727,12 +1785,14 @@ void DCRLagrangianSolver::recordWarm( void )
   w.m = mPair;
 
  for( auto & p : warmPts )
-  if( std::abs( p.z - rmin ) < 1e-9 ) {
+  if( (!reopt_enabled || !p.intermediate) && std::abs( p.z - rmin ) < 1e-9 ) {
    p = std::move( w );
    return;
    }
- if( warmPts.size() >= maxWarmPts )
-  warmPts.erase( warmPts.begin() );
+ if( warmPts.size() >= maxWarmPts ) {
+  auto oldest=std::find_if(warmPts.begin(),warmPts.end(),[](const auto & p){return p.intermediate;});
+  warmPts.erase(oldest==warmPts.end()?warmPts.begin():oldest);
+ }
  warmPts.push_back( std::move( w ) );
  }
 
@@ -1760,9 +1820,13 @@ void DCRLagrangianSolver::keepFeasible( const std::vector< int > & path ,
 
 void DCRLagrangianSolver::checkWarmKey( void )
 {
- const std::vector< double > key = {
+ std::vector< double > key = {
   double( numNodes ) , double( numLinks ) , double( Flow.sourcenode ) ,
   double( Flow.sinknode ) , Flow.burst , Flow.rate , Flow.deadline };
+ if(reopt_enabled) {
+  key={double(numNodes),double(numLinks),double(Flow.sourcenode),double(Flow.sinknode),MTU};
+  for(int a=0;a<numLinks;++a) {key.push_back(Links[a].startnode);key.push_back(Links[a].endnode);}
+ }
  if( key != warmKey ) {
   warmPts.clear();
   warmKey = key;
@@ -1893,11 +1957,30 @@ void DCRLagrangianSolver::tightenPath( const std::vector< int > & path ,
 // original binary-flow problem. Refuse to create cuts from an absent path.
 bool DCRLagrangianSolver::solveSPT()
 {
+ if(reopt_enabled) {
+  spt.setArcIds(RedGraPos);
+  const auto point=nearest_restart();
+  spt.setWarmState(point?point->tree:nullptr);
+  std::vector<int> cutoff;
+  double upper=Inf<double>();
+  for(const auto & path:sp_cutoff_routes) {
+   double value=0;for(int a:path)value+=Linksp[a].cost;
+   if(value<upper) {upper=value;cutoff=path;}
+  }
+  spt.setCutoffPath(cutoff);
+ }
  // Invalidate the previous result before a possibly interrupted solve.
  const int was_solved = solvedflag, was_initialized = inizialflag;
  lagstat = Error;
  solvedflag = inizialflag = 0;
+ const auto stats_before=spt.getReoptStats();
  spt.Solve();
+ if(reopt_enabled) {
+  const auto & after=spt.getReoptStats();++restart_stats.spt;
+  restart_stats.forward_repairs+=after.forward_repairs-stats_before.forward_repairs;
+  restart_stats.backward_repairs+=after.backward_repairs-stats_before.backward_repairs;
+  restart_stats.cutoffs+=after.cutoffs-stats_before.cutoffs;
+ }
  spstat = spt.getStatus();
  if(spstat == SPT::OK) {
   lagstat = OK;

@@ -1632,6 +1632,24 @@ static void test_block_change( void )
 
 class InspectRelaxation : public SFDCRBRelaxationSolver {
 public:
+ auto master_signature() const {
+  std::vector<std::tuple<double,double,double,double,bool,const void *,const void *>> result;
+  for(const auto & p:certified_partition())result.emplace_back(p.a,p.b,p.lb,p.arg,p.fathomed,p.cuts.get(),p.sample.get());
+  return result;
+ }
+ std::size_t master_samples() const {
+  return std::count_if(certified_partition().begin(),certified_partition().end(),[](const auto & p){return bool(p.sample);});
+ }
+ std::size_t master_retired() const {
+  return std::count_if(certified_partition().begin(),certified_partition().end(),[](const auto & p){return p.fathomed;});
+ }
+ auto master_cut_head() const {
+  return certified_partition().empty()?std::shared_ptr<const DCRAffineMaster::Pool>{}:certified_partition().front().cuts;
+ }
+ bool has_master_cut(const std::shared_ptr<const DCRAffineMaster::Pool> & cut) const {
+  for(const auto & leaf:certified_partition())for(auto p=leaf.cuts;p;p=p->parent)if(p==cut)return true;
+  return false;
+ }
  bool closed(Index a) {return arc_closed(a);}
  bool has_branch_witness() const { return( branch_result().available ); }
  bool has_fresh_instance() const { return( f_instance_fresh ); }
@@ -1888,10 +1906,12 @@ static void test_rabax_refinement_tranches()
  g.ndel.assign(2,0);g.arc(0,1,8,3);g.arc(0,1,8,30);
  SingleFlowDCRBlock blk;load(blk,g);
  InspectRelaxation rs;blk.register_Solver(&rs);
+ rs.set_par(rs.intNodeReopt,0); // exercise the original interval-only tranches
  rs.set_par(rs.intRefineSplits,1);rs.set_par(rs.intMaxCuts,1);
  rs.compute();const double first=rs.certificate();
  rs.compute();const double second=rs.certificate();
- check(second>first && second<=9/(1-1.0/8)+1e-9,
+ const double optimum=9/(1-1.0/8);
+ check(second>=first && (second>first || near(first,optimum,1e-6)) && second<=optimum+1e-9,
        "RABaX: unchanged-node refinement did not retain partition");
  blk.chg_cost(0.25,0);rs.compute();
  check(rs.get_lb()<=0.75/(1-1.0/8)+1e-9,
@@ -1928,7 +1948,7 @@ static void test_rabax_active_delay_random()
 {
  // Independent path enumeration and convex rate optimization, including
  // signed routing costs, cycles and deadlines close to full capacity.
- std::mt19937 rng(20261202);
+ std::mt19937 rng(20261202);int snapshots=0;
  for(int trial=0;trial<100;++trial) {
   Net g;g.n=4;g.s=0;g.t=3;g.rate=.25+(rng()%100)/100.;
   g.burst=.25+(rng()%200)/100.;g.ndel.assign(4,0);
@@ -1954,6 +1974,7 @@ static void test_rabax_active_delay_random()
    costs.push_back(c);root=std::min(root,c);
   }
   InspectRelaxation rs;b.register_Solver(&rs);
+  std::ostringstream profile_log;rs.set_log(&profile_log);
   rs.set_par(rs.intInitialCuts,trial%3?1:8);
   rs.set_par(rs.intMaxCuts,trial%3?8:32);
   rs.set_par(rs.intRefineSplits,trial%5?4:0);
@@ -1978,12 +1999,19 @@ static void test_rabax_active_delay_random()
    if(rs.get_true_ub()-rs.get_lb()<=1e-6*std::max(1.,std::abs(rs.get_true_ub())))return;
    const auto children=rs.branch();check(children.size()==2,label+": missing branch");
    const double bound=rs.get_lb();
-   for(auto change:children) {auto undo=rs.apply(change,true);visit(bound);rs.apply(undo);delete undo;delete change;}
+   for(auto change:children) {
+    auto undo=rs.apply(change,true);visit(bound);rs.apply(undo);
+    delete undo;delete change;
+   }
   };
   visit(-Inf<double>());
   check(root==INF?best==INF:near(best,root,1e-6),label+": missed optimum");
+  const auto text=profile_log.str();const std::string marker="inherited_master_intervals=";
+  for(std::size_t p=0;(p=text.find(marker,p))!=std::string::npos;p+=marker.size())
+   if(std::stoul(text.substr(p+marker.size()))>0)++snapshots;
   b.unregister_Solver(&rs);
  }
+ check(snapshots>0,"active delay: parent master inheritance was not exercised");
 }
 
 static void test_incremental_reuse()
@@ -2031,6 +2059,7 @@ static void test_incremental_reuse()
  h.ndel.assign(2,0);h.arc(0,1,8,3);h.arc(0,1,8,30);
  SingleFlowDCRBlock blk;load(blk,h);InspectRelaxation rs;
  blk.register_Solver(&rs);rs.set_par(rs.intInitialCuts,1);rs.set_par(rs.intMaxCuts,8);
+ rs.set_par(rs.intNodeReopt,0); // isolate the shared tranche allowance
  rs.set_par(rs.intRefineSplits,1);rs.set_par(rs.dblRefineTime,0.0);
  std::ostringstream log;rs.set_log(&log);
  rs.compute();const double lb=rs.certificate();
@@ -2038,7 +2067,8 @@ static void test_incremental_reuse()
  check(profile.find(" branch_refine_splits=1 ")!=std::string::npos,
        "refine budget: adaptive rounds exceeded or lost shared split allowance");
  rs.compute();
- check(rs.certificate()>lb && rs.get_lb()<=9/(1-1.0/8)+1e-9,
+ check(rs.certificate()>=lb && (rs.certificate()>lb || near(lb,9/(1-1.0/8),1e-6)) &&
+       rs.get_lb()<=9/(1-1.0/8)+1e-9,
        "refine budget: next compute did not reset budget or invalidated certificate");
  blk.unregister_Solver(&rs);
 }
@@ -2258,7 +2288,10 @@ static void test_cut_budget( void )
    const int status = rs.compute();
    check( status == Solver::kOK || status == Solver::kStopIter ,
           "RelaxationSolver: cut-limited compute failed" );
-   check( rs.getNumGeneratedCuts() >= 1 && rs.getNumGeneratedCuts() <= limit ,
+   const auto count=rs.getNumGeneratedCuts();
+   const bool reused_closed=count==0 && rs.has_true_var_solution() &&
+    rs.get_true_ub()-rs.get_lb()<=1e-6*std::max(1.,std::abs(rs.get_true_ub()));
+   check( (count>=1 || reused_closed) && count<=limit ,
           "RelaxationSolver: per-compute cut budget/reset" );
    check( rs.get_lb() <= optimum + 1e-5 * std::max( 1.0 , optimum ) ,
           "RelaxationSolver: invalid cut-limited bound" );
@@ -2531,10 +2564,305 @@ static void test_benders_negative_cost( void )
 /*--------------------------------- MAIN -----------------------------------*/
 /*--------------------------------------------------------------------------*/
 
+static void test_incremental_spt_trees()
+{
+ std::mt19937 rng(81621);std::size_t repairs=0,detours=0;
+ for(int trial=0;trial<120;++trial) {
+  Net g=random_net(rng,6,14);std::vector<SPT::SPTLink> links;
+  for(int a=0;a<g.m();++a) links.push_back({g.sn[a],g.en[a],g.cost[a],0});
+  SPT parent;parent.LoadProblem(g.n,g.m(),links,g.s,g.t);parent.Solve();
+  if(parent.getStatus()!=SPT::OK) continue;
+  auto state=parent.getState(true);
+  for(int omitted=0;omitted<g.m();++omitted) {
+   auto next=links;next.erase(next.begin()+omitted);
+   std::vector<int> ids;for(int a=0;a<g.m();++a) if(a!=omitted) ids.push_back(a);
+   SPT cold,warm;cold.LoadProblem(g.n,int(next.size()),next,g.s,g.t);cold.Solve();
+   warm.LoadProblem(g.n,int(next.size()),next,g.s,g.t);warm.setArcIds(ids);warm.setWarmState(state);warm.Solve();
+   check(cold.getStatus()==warm.getStatus(),"incremental SPT: incorrect status");
+   if(cold.getStatus()==SPT::OK) {
+    check(near(cold.getDistance(),warm.getDistance()),"incremental SPT: incorrect path cost");
+    const auto x=cold.getLabel(),y=warm.getLabel();
+    check(x.size()==y.size(),"incremental SPT: missing labels");
+    for(std::size_t v=0;v<x.size();++v)check(near(x[v],y[v]),"incremental SPT: stale forward labels");
+    repairs+=warm.getReoptStats().forward_repairs+warm.getReoptStats().backward_repairs;
+    // Changing costs must invalidate the old exact-label repair. A surviving
+    // path still supplies a safe upper cutoff, with scaled backward bounds.
+    auto candidate=warm.getPath();for(auto & e:next)e.cost=std::max(0.,e.cost*(.2+(rng()%200)/100.));
+    cold.updCosts(next);cold.Solve();warm.updCosts(next);
+    warm.setCutoffPath(omitted%2?candidate:std::vector<int>{});warm.Solve();
+    detours+=warm.getReoptStats().detours;
+    check(cold.getStatus()==warm.getStatus() && near(cold.getDistance(),warm.getDistance()),
+          "incremental SPT: stale labels after cost change or invalid cutoff");
+   }
+  }
+ }
+ check(repairs>0,"incremental SPT: no repair exercised");
+ check(detours>0,"incremental SPT: no detour cutoff exercised");
+}
+
+static void test_repair_cutoff_and_lazy_labels()
+{
+ // The forward affected set is smaller. Vertex 3 is extracted before t
+ // in reduced distance, but its old backward distance proves it cannot
+ // improve the surviving route. Full public labels must still be exact.
+ for(bool signed_costs:{false,true}) {
+  std::vector<SPT::SPTLink> links{{0,1,1,0},{1,2,1,0},{2,7,1,0},{1,3,1,0},
+   {0,4,3,0},{4,1,0,0},{3,7,100,0},{5,0,0,0},{6,5,0,0},{8,6,0,0},{9,8,0,0}};
+  const std::vector<double> potential{-2,4,1,-7,3,0,-1,2,5,-4};
+  if(signed_costs)for(auto & e:links)e.cost+=potential[e.endnode]-potential[e.startnode];
+  SPT parent;parent.LoadProblem(10,int(links.size()),links,0,7);parent.Solve();
+  const auto state=parent.getState(true);
+  links.erase(links.begin());std::vector<int> ids(links.size());std::iota(ids.begin(),ids.end(),1);
+  SPT warm,cold;warm.LoadProblem(10,int(links.size()),links,0,7);
+  warm.setArcIds(ids);warm.setWarmState(state);warm.setCutoffPath({3,4,0,1});warm.Solve();
+  cold.LoadProblem(10,int(links.size()),links,0,7);cold.Solve();
+  check(warm.getStatus()==SPT::OK && near(warm.getDistance(),cold.getDistance()),
+        "repair cutoff: wrong shortest path");
+  check(warm.getReoptStats().repair_pruned>0 && warm.getReoptStats().partial_repairs>0,
+        "repair cutoff: no pruning/partial repair exercised");
+  const auto partial=warm.getState(false);
+  check(!partial->forward.exact,"repair cutoff: partial labels exposed as exact");
+  const auto expected=cold.getLabel(),actual=warm.getLabel();
+  for(std::size_t v=0;v<expected.size();++v)
+   check(near(actual[v],expected[v]),"repair cutoff: lazy public label is not exact");
+  check(warm.getState(false)->forward.exact,"repair cutoff: full labels remained stale");
+ }
+}
+
+static void test_certified_affine_cuts()
+{
+ std::mt19937 rng(19301);
+ for(int trial=0;trial<70;++trial) {
+  Net g=random_net(rng,5,9);g.rate=.5;g.burst=1;g.deadline=2;
+  DCRData data;fill(data,g);
+  const double a=.5,b=1.5,z=1.,lambda=.2+(rng()%200)/10.;
+  auto cut=DCRAffineMaster::build(a,b,z,lambda,data.flow,g.MTU,data.links,data.nodes);
+  if(!cut) continue;
+  for(int j=0;j<=30;++j) {
+   const double point=a+(b-a)*j/30.;double optimum=INF,dual=INF;
+   for(const auto & path:all_paths(g,g.s,g.t)) {
+    optimum=std::min(optimum,path_opt_lb(g,path,point));
+    double value=lambda*(g.burst/point-g.deadline);bool available=true;
+    for(int id:path) {
+     const auto & e=data.links[id];
+     if(e.capacity<point) {available=false;break;}
+     const double rate=e.cost>0?std::clamp(std::sqrt(lambda*g.MTU/e.cost),point,e.capacity):e.capacity;
+     value+=e.cost*rate+e.fixed+lambda*(g.MTU/rate+g.MTU/e.speed+e.delay+data.nodes[e.startnode].delay);
+    }
+    if(available) dual=std::min(dual,value);
+   }
+   check(optimum==INF || cut->at(point)<=optimum+1e-8*std::max(1.,std::abs(optimum)),
+         "certified affine cut: overestimated a feasible fixed-r_min optimum");
+   check(dual==INF || cut->at(point)<=dual+1e-8*std::max(1.,std::abs(dual)),
+         "certified affine cut: overestimated the enumerated fixed-lambda dual");
+  }
+ }
+}
+
+static void test_certified_envelope_minimum()
+{
+ std::mt19937 rng(47219);
+ for(int trial=0;trial<700;++trial) {
+  const double a=(int(rng()%101)-50)/7.,b=a+(trial%9?(rng()%100)/9.:0.);
+  std::vector<DCRAffineMaster::Cut> cuts;
+  for(unsigned k=0,n=1+rng()%25;k<n;++k)
+   cuts.push_back({a,b,a+(int(rng()%201)-100)/11.,(int(rng()%401)-200)/13.,(int(rng()%51)-25)/5.});
+  long double reference=std::numeric_limits<long double>::infinity();
+  auto value=[&](long double z) {
+   long double result=-std::numeric_limits<long double>::infinity();
+   for(const auto & c:cuts)result=std::max(result,c.at(z));return result;
+  };
+  reference=std::min(value(a),value(b));
+  // Independent LP vertex enumeration, including inactive intersections.
+  for(std::size_t i=0;i<cuts.size();++i)for(std::size_t j=0;j<i;++j) {
+   const long double d=static_cast<long double>(cuts[i].slope)-cuts[j].slope;
+   if(d==0)continue;
+   const long double z=static_cast<long double>(a)+(cuts[j].at(a)-cuts[i].at(a))/d;
+   if(z>=a && z<=b)reference=std::min(reference,value(z));
+  }
+  double arg=0;const double lower=DCRAffineMaster::minimum(cuts,a,b,&arg);
+  const double tolerance=1e-8*std::max(1.0,std::abs(double(reference)));
+  check(arg>=a && arg<=b && lower<=reference+tolerance && lower>=reference-tolerance,
+        "certified envelope: wrong minimum or argument");
+  check(std::abs(value(arg)-reference)<=tolerance,"certified envelope: argument is not a minimizer");
+ }
+}
+
+static void test_unified_master_state()
+{
+ Net g;g.n=2;g.s=0;g.t=1;g.rate=1;g.burst=1;g.deadline=1;g.ndel.assign(2,0);
+ g.arc(0,1,8,1);g.arc(0,1,8,3);g.arc(0,1,8,5);
+ SingleFlowDCRBlock block;load(block,g);InspectRelaxation solver;block.register_Solver(&solver);
+ solver.set_par(solver.intMaxCuts,1);solver.set_par(solver.intRefineSplits,0);
+ check(solver.compute()==Solver::kOK,"unified master: root failed");
+ const auto parent=solver.master_signature();
+ check(!parent.empty() && solver.master_samples()>0,"unified master: no persistent point sample");
+ const auto parent_cut=solver.master_cut_head();const double root_bound=solver.get_lb();
+ SingleFlowDCRBlockChange close_cheap(SingleFlowDCRBlockChange::eCloseArc,0);
+ auto undo=solver.apply(&close_cheap,true);
+ check(solver.master_samples()==0 && solver.get_lb()==root_bound,
+       "unified master: child kept a parent dual upper sample or lost its lower bound");
+ check(solver.compute()==Solver::kOK,"unified master: first child failed");
+ const auto child_cut=solver.master_cut_head();
+ check(solver.get_lb()<=3*2/(1-1./8)+1e-7,"unified master: invalid child lower bound");
+ solver.apply(undo);delete undo;
+ check(solver.master_signature()==parent && solver.master_cut_head()==parent_cut,
+       "unified master: undo did not restore the whole parent state");
+ SingleFlowDCRBlockChange close_expensive(SingleFlowDCRBlockChange::eCloseArc,2);
+ undo=solver.apply(&close_expensive,true);solver.compute();
+ check(solver.get_lb()<=2/(1-1./8)+1e-7 && !solver.has_master_cut(child_cut),
+       "unified master: a sibling consumed another child's cuts");
+ solver.apply(undo);delete undo;block.unregister_Solver(&solver);
+
+ SingleFlowDCRBlock limited;load(limited,g);InspectRelaxation timed;limited.register_Solver(&timed);
+ timed.set_par(timed.dblRefineTime,1e-12);
+ check(timed.compute()==Solver::kOK && !timed.master_signature().empty() &&
+       timed.get_lb()<=2/(1-1./8)+1e-7,
+       "unified master: tranche interruption lost its covering partition");
+ timed.set_par(timed.dblRefineTime,1.);
+ check(timed.compute()==Solver::kOK && timed.has_true_var_solution() &&
+       timed.get_lb()<=2/(1-1./8)+1e-7,
+       "unified master: resume after tranche interruption failed");
+ limited.unregister_Solver(&timed);
+
+ SingleFlowDCRBlock unsplit;load(unsplit,g);InspectRelaxation point_only;unsplit.register_Solver(&point_only);
+ point_only.set_par(point_only.intRefineSplits,0);point_only.set_par(point_only.intMaxCuts,8);
+ check(point_only.compute()==Solver::kOK && point_only.master_signature().size()==1 &&
+       point_only.getNumGeneratedCuts()>1 && point_only.getNumGeneratedCuts()<=8,
+       "unified master: disabling splits also disabled master point cuts");
+ unsplit.unregister_Solver(&point_only);
+
+ g.deadline=10;SingleFlowDCRBlock flagged;load(flagged,g);InspectRelaxation s;flagged.register_Solver(&s);
+ std::ostringstream log;s.set_log(&log);s.set_par(Solver::dblUpCutOff,.5);
+ check(s.compute()==CDASolver::kCutOff && s.master_retired()>0,"unified master: cutoff flag missing");
+ const auto flags=s.master_signature();
+ undo=s.apply(&close_expensive,true);log.str("");log.clear();
+ check(s.compute()==CDASolver::kCutOff && s.getNumGeneratedCuts()==0 &&
+       log.str().find(" retained_fathomed=1 ")!=std::string::npos &&
+       log.str().find(" interval_solves=0 ")!=std::string::npos,
+       "unified master: valid fathoming flag caused repeated oracle work");
+ s.apply(undo);delete undo;
+ check(s.master_signature()==flags,"unified master: undo lost fathoming flags");
+ log.str("");log.clear();s.set_par(Solver::dblUpCutOff,20.);
+ check(s.compute()==Solver::kOK && s.has_true_var_solution() && s.get_lb()<=1+1e-7 &&
+       log.str().find(" reactivated_intervals=1 ")!=std::string::npos,
+       "unified master: invalid cutoff flag was not reactivated");
+ flagged.chg_cost(.25,0);
+ check(s.compute()==Solver::kOK && s.get_lb()<=.25+1e-7,
+       "unified master: objective change retained stale cuts/flags");
+ flagged.unregister_Solver(&s);
+}
+
+static void test_validated_lambda_restart()
+{
+ std::mt19937 rng(87214);std::size_t restarted=0,filtered=0,without_zero=0;
+ for(int trial=0;trial<100;++trial) {
+  Net g=random_net(rng,5,10);g.rate=.5;g.burst=.5;g.deadline=2;
+  for(auto & c:g.cost)c+=.25;
+  DCRLagrangianSolver solver;solver.setReoptimization(true);
+  std::shared_ptr<const DCRLagrangianSolver::RestartMemory> parent;
+  for(int step=0;step<5;++step) {
+   DCRData data;fill(data,g);const double z=step==3?1.:.5;
+   if(step==4)data.flow.burst*=.7; // same network, different interval relaxation
+   if((step==1 || step==2) && step-1<g.m())data.links[step-1].capacity=0;
+   if(step==2)solver.setRestartMemory(parent); // sibling restores the parent
+   solver.LoadProblem(g.n,g.m(),data.flow,data.links.data(),data.nodes.data(),g.MTU,z);
+   auto paths=all_paths(g,g.s,g.t,[&](int a){return data.links[a].capacity>=z;});
+   auto evaluate=[&](double lambda) {
+    double best=INF,slope=0;
+    for(const auto & path:paths) {
+     double alpha=0,beta=data.flow.burst/z-data.flow.deadline;
+     for(int id:path) {
+      const auto & e=data.links[id];
+      const double r=std::clamp(std::sqrt(lambda*g.MTU/e.cost),z,e.capacity);
+      alpha+=e.cost*r+e.fixed;
+      beta+=g.MTU/r+g.MTU/e.speed+e.delay+data.nodes[e.startnode].delay;
+     }
+     const double value=alpha+lambda*beta;
+     if(value<best) {best=value;slope=beta;}
+    }
+    return std::pair{best,slope};
+   };
+   double minimum_delay=INF;
+   for(const auto & path:paths) {
+    double d=data.flow.burst/z;
+    for(int id:path) {const auto & e=data.links[id];d+=g.MTU/e.capacity+g.MTU/e.speed+e.delay+data.nodes[e.startnode].delay;}
+    minimum_delay=std::min(minimum_delay,d);
+   }
+   solver.Solve();
+   if(minimum_delay>data.flow.deadline+1e-10) {
+    check(solver.getStatus()==DCRLagrangianSolver::Infeasible,"lambda restart: missed infeasibility");
+   } else {
+    check(solver.getStatus()==DCRLagrangianSolver::OK,"lambda restart: failed on a feasible graph");
+    double lo=0,hi=1,best=evaluate(0).first;
+    for(int k=0;k<80 && evaluate(hi).second>0;++k)hi*=2;
+    for(int k=0;k<100;++k) {
+     const double mid=lo+(hi-lo)/2;const auto [value,beta]=evaluate(mid);
+     best=std::max(best,value);if(beta>0)lo=mid;else hi=mid;
+    }
+    check(near(solver.getObjVal(),best,2e-6),"lambda restart: incorrect enumerated dual optimum");
+   }
+   if(step==0)parent=solver.getRestartMemory();
+  }
+  restarted+=solver.getRestartStats().restarts;filtered+=solver.getRestartStats().filtered;
+  without_zero+=solver.getRestartStats().without_zero;
+ }
+ check(restarted>0 && filtered>0,"lambda restart: no reuse/filtering exercised");
+ check(without_zero>0,"lambda restart: no solve skipped lambda zero");
+ // Continuous rates: even a single path has a curved dual. A cached
+ // supporting line must never be treated as an actual dual evaluation.
+ Net g;g.n=2;g.s=0;g.t=1;g.rate=1;g.burst=0;g.deadline=.6;g.ndel.assign(2,0);g.arc(0,1,10,1);
+ DCRData data;fill(data,g);DCRLagrangianSolver solver;solver.setReoptimization(true);
+ solver.LoadProblem(2,1,data.flow,data.links.data(),data.nodes.data(),1,1);solver.Solve();
+ check(solver.getStatus()==DCRLagrangianSolver::OK && near(solver.getObjVal(),2.,1e-7),
+       "lambda pool: cold continuous dual failed");
+ solver.LoadProblem(2,1,data.flow,data.links.data(),data.nodes.data(),1,1);solver.Solve();
+ check(solver.getRestartStats().without_zero>0 && solver.getNumIte()==1,
+       "lambda pool: exact restart did not avoid initialization");
+ data.flow.burst=.1;
+ solver.LoadProblem(2,1,data.flow,data.links.data(),data.nodes.data(),1,1);solver.Solve();
+ check(solver.getStatus()==DCRLagrangianSolver::OK && near(solver.getObjVal(),2.5,1e-7),
+       "lambda pool: reused curved majorant as a dual lower bound");
+ check(solver.getRestartStats().intermediate_cuts>2,"lambda pool: intermediate lines were not stored");
+}
+
+static void test_capacity_rate_candidate()
+{
+ // Feasibility is NOT globally monotone in r_min. The short capacity-2
+ // path disappears just above 2; the seven-hop capacity-8 path only
+ // becomes delay-feasible at r_min >= 4.
+ Net g;g.n=8;g.s=0;g.t=7;g.rate=.5;g.burst=1;g.deadline=2;g.ndel.assign(8,0);
+ g.arc(0,7,2,1);for(int i=0;i<7;++i)g.arc(i,i+1,8,1);
+ DCRData data;fill(data,g);DCRLagrangianSolver solver;solver.setReoptimization(true);
+ solver.LoadProblem(g.n,g.m(),data.flow,data.links.data(),data.nodes.data(),1,1);
+ solver.Solve();const double before=solver.getObjVal();
+ check(!solver.feasibleRateCandidate(.5,.9),"rate recovery: proposed a point below feasibility");
+ check(!solver.feasibleRateCandidate(std::nextafter(2.,3.),3.9),"rate recovery: crossed an infeasible capacity gap");
+ const auto boundary=solver.feasibleRateCandidate(2,2);
+ check(boundary && *boundary==2,"rate recovery: lost a feasible closed capacity endpoint");
+ const auto upper=solver.feasibleRateCandidate(2.1,7);
+ check(upper && *upper>=4 && *upper<=7,"rate recovery: failed after a capacity gap");
+ check(solver.getStatus()==DCRLagrangianSolver::OK && solver.getObjVal()==before,
+       "rate recovery: candidate search mutated the current oracle result");
+ if(upper) {solver.updrmin(*upper);solver.Solve();
+  check(solver.getStatus()==DCRLagrangianSolver::OK,"rate recovery: proposed an infeasible point");}
+ solver.closeArcs({0},1);
+ check(!solver.feasibleRateCandidate(1,1.9),"rate recovery: reused a closed path");
+ int arc=0;solver.openArcs(&arc,1);
+ check(bool(solver.feasibleRateCandidate(1,1.9)),"rate recovery: failed to restore a reopened path");
+}
+
 int main( void )
 {
  test_spt_random();
  test_spt_edges();
+ test_incremental_spt_trees();
+ test_repair_cutoff_and_lazy_labels();
+ test_certified_affine_cuts();
+ test_certified_envelope_minimum();
+ test_unified_master_state();
+ test_validated_lambda_restart();
+ test_capacity_rate_candidate();
  test_dcr_spt_random();
  test_dcr_spt_edges();
  test_lagrangian_random();

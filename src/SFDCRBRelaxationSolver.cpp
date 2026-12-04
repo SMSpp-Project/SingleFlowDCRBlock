@@ -66,7 +66,7 @@ double profile_seconds( ProfileClock::time_point start )
 void SFDCRBRelaxationSolver::set_par( idx_type par, int value )
 {
  if( par >= intRefineSplits && par < intLastRABaX ) {
-  if( value < 0 || ((par == intRoutingFallback || par == intInheritBounds) &&
+  if( value < 0 || ((par == intRoutingFallback || par == intInheritBounds || par == intNodeReopt) &&
                    value > 1) )
    throw std::invalid_argument("invalid RABaX refinement/fallback parameter");
   if( par == intRefineSplits ) f_refine_splits = value;
@@ -74,6 +74,7 @@ void SFDCRBRelaxationSolver::set_par( idx_type par, int value )
   if( par == intRoutingFallback && value != 0 )
    throw std::invalid_argument("intRoutingFallback=1 was removed: RaBAX branches by two arc closures only");
   if( par == intInitialCuts ) f_initial_cuts = value;
+  if( par == intNodeReopt ) f_node_reopt = value != 0;
   if( par == intInheritBounds ) {
    f_inherit_bounds = value != 0;
    v_certificate_parents.clear();
@@ -89,6 +90,7 @@ int SFDCRBRelaxationSolver::get_int_par( idx_type par ) const {
  if( par == intRoutingFallback ) return 0;
  if( par == intInheritBounds ) return f_inherit_bounds;
  if( par == intInitialCuts ) return f_initial_cuts;
+ if( par == intNodeReopt ) return f_node_reopt;
  return SingleFlowDCRBendersSolver::get_int_par(par);
 }
 int SFDCRBRelaxationSolver::get_dflt_int_par( idx_type par ) const {
@@ -97,6 +99,7 @@ int SFDCRBRelaxationSolver::get_dflt_int_par( idx_type par ) const {
  if( par == intRoutingFallback ) return 0;
  if( par == intInheritBounds ) return 1;
  if( par == intInitialCuts ) return 0;
+ if( par == intNodeReopt ) return 1;
  return SingleFlowDCRBendersSolver::get_dflt_int_par(par);
 }
 Solver::idx_type SFDCRBRelaxationSolver::int_par_str2idx(const std::string & name) const {
@@ -107,7 +110,7 @@ Solver::idx_type SFDCRBRelaxationSolver::int_par_str2idx(const std::string & nam
 const std::string & SFDCRBRelaxationSolver::int_par_idx2str(idx_type par) const {
  static const std::string names[] = {"intRefineSplits", "intRefineStall",
                                     "intRoutingFallback", "intInheritBounds",
-                                    "intInitialCuts"};
+                                    "intInitialCuts", "intNodeReopt"};
  if( par >= intRefineSplits && par < intLastRABaX ) return names[par-intRefineSplits];
  return SingleFlowDCRBendersSolver::int_par_idx2str(par);
 }
@@ -125,6 +128,7 @@ void SFDCRBRelaxationSolver::set_Block( Block * block )
  f_partition_revision = std::numeric_limits<std::size_t>::max();
  f_inherited_intervals = 0;
  f_saved_primal.reset();
+ f_saved_lagrangian.reset();f_saved_interval.reset();
  f_instance_fresh = false;
  clear_implications();
  f_terminal = false;
@@ -203,6 +207,12 @@ void SFDCRBRelaxationSolver::load_BenBound()
   v_closed.resize(n,false);
  }
  SingleFlowDCRBendersSolver::load_BenBound();
+ setNodeReoptimization(f_node_reopt);
+ f_interval_solver.setReoptimization(f_node_reopt);
+ if(f_node_reopt) {
+  setLagrangianMemory(f_saved_lagrangian);
+  f_interval_solver.setRestartMemory(f_saved_interval);
+ }
  f_bound_dirty.store(false,std::memory_order_relaxed);
 }
 
@@ -278,7 +288,12 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
   ~RestoreWarmLambda() { solver.setWarmLambda( enabled ); }
  } restore_warm{ *this , get_int_par( intWarmLambda ) != 0 };
  BenBound::setWarmLambda( false );
+ setNodeReoptimization(f_node_reopt);
+ f_interval_solver.setReoptimization(f_node_reopt);
 
+ const auto lag_before=getLagrangianStats(),interval_before=f_interval_solver.getRestartStats();
+ const auto recovery_before=getRecoveryStats();
+ const auto inherited_master_intervals=f_node_reopt?v_bound_intervals.size():0;
  const bool partition_valid = f_partition_revision ==
   f_solution_revision.load(std::memory_order_relaxed);
  const OFValue retained_cert = partition_valid ? f_cert :
@@ -340,10 +355,20 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
   // state across the traversal stack avoids copying a dense solution per undo.
   if( status != kError && f_inherit_bounds && f_terminal &&
       std::isfinite(f_terminal_cost) && has_var_solution() ) {
-   if( !f_profile.reused_primal )
+   if( !f_profile.reused_primal || !f_saved_primal ||
+       f_saved_primal->cost!=f_terminal_cost || f_saved_primal->x!=f_terminal_x ||
+       f_saved_primal->r!=f_terminal_r )
     f_saved_primal = std::make_shared<CertificateFrame::Primal>(
      CertificateFrame::Primal{f_terminal_x,f_terminal_r,f_terminal_cost});
   } else f_saved_primal.reset();
+  if(f_node_reopt && status!=kError && status!=kStopTime && results_available &&
+     BenBound::getStat()==BenBound::OK) {
+   const auto ub=get_ub();
+   if(!std::isfinite(ub) || ub-get_lb()>std::max(f_AbsAcc,f_RelAcc*std::max(1.0,std::abs(ub)))) {
+    f_saved_lagrangian=getLagrangianMemory();
+    f_saved_interval=f_interval_solver.getRestartMemory();
+   }
+  }
   f_partition_revision = f_solution_revision.load(std::memory_order_relaxed);
   if( f_log ) {
    const double total = profile_seconds( start );
@@ -354,6 +379,33 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
     << " status=" << status << " reason=" << reason
     << " warm_lambda=0 refine_enabled=1"
     << " inherit_bounds=" << f_inherit_bounds
+    << " node_reopt=" << f_node_reopt
+    << " unified_master=" << f_node_reopt
+    << " master_steps=" << f_profile.master_steps
+    << " master_reused_samples=" << f_profile.reused_samples
+    << " retained_fathomed=" << f_profile.retained_fathomed
+    << " reactivated_intervals=" << f_profile.reactivated
+    << " inherited_master_intervals=" << inherited_master_intervals
+    << " lambda_restarts=" << getLagrangianStats().restarts-lag_before.restarts
+    << " interval_lambda_restarts=" << f_interval_solver.getRestartStats().restarts-interval_before.restarts
+    << " lambda_cache_models=" << getLagrangianStats().cache_models+f_interval_solver.getRestartStats().cache_models-lag_before.cache_models-interval_before.cache_models
+    << " lambda_without_zero=" << getLagrangianStats().without_zero+f_interval_solver.getRestartStats().without_zero-lag_before.without_zero-interval_before.without_zero
+    << " lambda_warm_fallbacks=" << getLagrangianStats().warm_fallbacks+f_interval_solver.getRestartStats().warm_fallbacks-lag_before.warm_fallbacks-interval_before.warm_fallbacks
+    << " lambda_intermediate_cuts=" << getLagrangianStats().intermediate_cuts+f_interval_solver.getRestartStats().intermediate_cuts-lag_before.intermediate_cuts-interval_before.intermediate_cuts
+    << " lambda_floor_cuts=" << getLagrangianStats().floor_majorants+f_interval_solver.getRestartStats().floor_majorants-lag_before.floor_majorants-interval_before.floor_majorants
+    << " spt_repair_forward=" << getLagrangianStats().forward_repairs+f_interval_solver.getRestartStats().forward_repairs-lag_before.forward_repairs-interval_before.forward_repairs
+    << " spt_repair_backward=" << getLagrangianStats().backward_repairs+f_interval_solver.getRestartStats().backward_repairs-lag_before.backward_repairs-interval_before.backward_repairs
+    << " spt_cutoffs=" << getLagrangianStats().cutoffs+f_interval_solver.getRestartStats().cutoffs-lag_before.cutoffs-interval_before.cutoffs
+    << " spt_tree_builds=" << getLagrangianStats().tree_builds+f_interval_solver.getRestartStats().tree_builds-lag_before.tree_builds-interval_before.tree_builds
+    << " spt_detours=" << getLagrangianStats().detours+f_interval_solver.getRestartStats().detours-lag_before.detours-interval_before.detours
+    << " spt_partial_repairs=" << getLagrangianStats().partial_repairs+f_interval_solver.getRestartStats().partial_repairs-lag_before.partial_repairs-interval_before.partial_repairs
+    << " spt_repair_pruned=" << getLagrangianStats().repair_pruned+f_interval_solver.getRestartStats().repair_pruned-lag_before.repair_pruned-interval_before.repair_pruned
+    << " feasibility_checks=" << getLagrangianStats().feasibility_checks-lag_before.feasibility_checks
+    << " feasibility_rejections=" << getLagrangianStats().feasibility_rejections-lag_before.feasibility_rejections
+    << " rate_recoveries=" << getRecoveryStats().attempts-recovery_before.attempts
+    << " rate_capacity_candidates=" << getRecoveryStats().capacity_candidates-recovery_before.capacity_candidates
+    << " rate_relocations=" << getRecoveryStats().relocations-recovery_before.relocations
+    << " rate_grid_probes=" << getRecoveryStats().grid_probes-recovery_before.grid_probes
     << " total_s=" << total << " setup_s=" << setup_seconds
     << " benbound_s=" << benbound_seconds
     << " probes_s=" << f_profile.probe_seconds
@@ -370,6 +422,7 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
     << " solution_cache_hits=" << f_profile.solution_cache_hits
     << " refine_calls=" << f_profile.refine_calls
     << " interval_solves=" << f_profile.interval_solves
+    << " certified_affine_cuts=" << f_profile.affine_cuts
     << " inherited_intervals=" << f_inherited_intervals
     << " interval_refreshes=" << f_profile.interval_refreshes
     << " reused_primal=" << f_profile.reused_primal
@@ -389,7 +442,8 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
     << " LB=" << ( ( status == kStopTime || f_terminal || results_available || ! v_bound_intervals.empty() ) ? get_lb() :
        ( status == kInfeasible ? SMSpp_di_unipi_it::Inf< OFValue >() : lb_before ) )
     << " UB=" << ub_before << " cutoff=" << f_UpCutOff
-    << " master_rmin=" << ( results_available ? branch_result().rmin : 0 )
+    << " master_rmin=" << ( f_node_reopt ? f_zstar : (results_available ? branch_result().rmin : 0) )
+    << " sample_rmin=" << (results_available ? branch_result().rmin : 0)
     << " paths_available=" << ( results_available && branch_result().available )
     << " paths_equal=" << ( results_available && branch_result().available &&
                               branch_result().plus == branch_result().minus )
@@ -508,6 +562,16 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
   const auto tol=std::max(f_AbsAcc,f_RelAcc*std::max(1.0,std::abs(ub_before)));
   if(get_lb()>ub_before+tol) return finish(kError,"contradictory_bounds");
   if(ub_before-get_lb()<=tol) return finish(kOK,"inherited_gap_closed");
+ }
+
+ if(f_node_reopt) {
+  cut_work_started=true;
+  const auto master_start=f_log?ProfileClock::now():ProfileClock::time_point{};
+  const auto result=run_certified_master(cut_ceiling,active_cut_budget,cut_rounds);
+  f_instance_fresh=false;discard_solve_cache();
+  if(f_log)benbound_seconds=profile_seconds(master_start);
+  results_available=true;lb_before=get_lb();ub_before=get_ub();
+  return finish(result.status,result.reason);
  }
 
  // Screen children against the incumbent before the full Benders solve.
@@ -818,6 +882,7 @@ void SFDCRBRelaxationSolver::synchronize_certificates()
  f_infeasible = false;
  f_inherited_intervals = 0;
  f_saved_primal.reset();
+ f_saved_lagrangian.reset();f_saved_interval.reset();
  f_partition_revision = std::numeric_limits<std::size_t>::max();
  f_certificate_model_revision = revision;
 }
@@ -834,8 +899,12 @@ void SFDCRBRelaxationSolver::change_certificate( Index arc , bool restrict )
   // The feasible set only shrinks. Keep bounds on the ORIGINAL objective,
   // including any potential/negative-cost correction used by the parent.
   v_certificate_parents.push_back({arc,f_cert,f_infeasible,
-                                   v_bound_intervals,f_saved_primal});
-  for( auto & interval : v_bound_intervals ) interval.stale = true;
+                                   v_bound_intervals,f_saved_primal,
+                                   f_saved_lagrangian,f_saved_interval});
+  for( auto & interval : v_bound_intervals ) {
+   interval.stale=true;
+   interval.sample.reset(); // a parent's dual upper sample does not survive restriction
+  }
   f_inherited_intervals = v_bound_intervals.size();
  }
  else if( f_inherit_bounds && !v_certificate_parents.empty() &&
@@ -846,6 +915,8 @@ void SFDCRBRelaxationSolver::change_certificate( Index arc , bool restrict )
   f_infeasible = parent.infeasible;
   v_bound_intervals = std::move(parent.intervals);
   f_saved_primal = std::move(parent.primal);
+  f_saved_lagrangian=std::move(parent.lagrangian);
+  f_saved_interval=std::move(parent.interval_oracle);
  }
  else {
   // An arbitrary reopening/release can enlarge the feasible set. A child's
@@ -855,6 +926,7 @@ void SFDCRBRelaxationSolver::change_certificate( Index arc , bool restrict )
   f_cert = - SMSpp_di_unipi_it::Inf<OFValue>();
   f_infeasible = false;
   f_saved_primal.reset();
+  f_saved_lagrangian.reset();f_saved_interval.reset();
  }
  if( restrict && f_saved_primal &&
      f_saved_primal->x[arc] != 0.0 )
@@ -1248,30 +1320,55 @@ bool SFDCRBRelaxationSolver::sink_reachable( void )
 
 /*--------------------------------------------------------------------------*/
 
-double SFDCRBRelaxationSolver::interval_lb( double a , double b )
+double SFDCRBRelaxationSolver::interval_lb(double a,double b)
 {
- if( f_log )
-  ++f_profile.interval_solves;
- DCR::DCRFlow fl = f_flow;
- fl.burst = f_flow.burst * a / b;           // burst' / a == burst / b
+ return certify_interval(a,b).lb;
+}
 
- auto & pr = f_interval_solver;
- pr.setDeadline( getDeadline() );
- checkDeadline();
- pr.LoadProblem( int( v_nodes.size() ) , int( v_links.size() ) , fl ,
-                 v_links.data() , v_nodes.data() ,
-                 static_cast< SingleFlowDCRBlock * >( f_Block )->get_MTU() ,
-                 a );
- pr.Solve();
-
- if( pr.getStatus() == DCRLagrangianSolver::Infeasible )
-  return( SMSpp_di_unipi_it::Inf< OFValue >() );     // no solution here
- if( pr.getStatus() != DCRLagrangianSolver::OK )
-  return( - SMSpp_di_unipi_it::Inf< OFValue >() );   // claim nothing
- // Round both additions down, including the pre-existing reweighting shift.
- return DCRCertificate::down(original_bound(
-  pr.getObjVal()));
- }//end (SFDCRBRelaxationSolver::interval_lb )
+SFDCRBRelaxationSolver::BoundInterval
+SFDCRBRelaxationSolver::certify_interval(double a,double b,
+                         std::shared_ptr<const DCRAffineMaster::Pool> inherited,bool add_cut)
+{
+ if(f_log) ++f_profile.interval_solves;
+ BoundInterval interval{a,b,-SMSpp_di_unipi_it::Inf<double>(),false,std::move(inherited)};
+ interval.arg=a+(b-a)/2;
+ DCR::DCRFlow fl=f_flow;fl.burst=f_flow.burst*a/b;
+ auto & oracle=f_interval_solver;oracle.setReoptimization(f_node_reopt);
+ oracle.setDeadline(getDeadline());checkDeadline();
+ oracle.LoadProblem(int(v_nodes.size()),int(v_links.size()),fl,v_links.data(),
+                    v_nodes.data(),static_cast<SingleFlowDCRBlock *>(f_Block)->get_MTU(),a);
+ oracle.Solve();
+ if(oracle.getStatus()==DCRLagrangianSolver::Infeasible) {
+  interval.lb=SMSpp_di_unipi_it::Inf<double>();return interval;
+ }
+ if(oracle.getStatus()!=DCRLagrangianSolver::OK) return interval;
+ interval.lb=DCRCertificate::down(original_bound(oracle.getObjVal()));
+ if(f_node_reopt) {
+  const auto rates=oracle.getRSOLS();std::vector<int> next(v_nodes.size(),-1),path;
+  if(rates.size()==v_links.size()) {
+   for(std::size_t a=0;a<rates.size();++a)if(rates[a]>0)next[v_links[a].startnode]=int(a);
+   int vertex=f_flow.sourcenode;
+   for(std::size_t k=0;k<v_nodes.size() && vertex!=f_flow.sinknode;++k) {
+    const int a=next[vertex];if(a<0)break;
+    path.push_back(a);vertex=v_links[a].endnode;
+   }
+   if(vertex==f_flow.sinknode && path_is_valid(path))
+    interval.route=std::make_shared<const std::vector<int>>(std::move(path));
+  }
+ }
+ if(f_node_reopt && add_cut) {
+  const auto cut=DCRAffineMaster::build(a,b,a+(b-a)/2,oracle.currentMultiplier(),
+    f_flow,static_cast<SingleFlowDCRBlock *>(f_Block)->get_MTU(),v_links,v_nodes,
+    getDeadline(),original_bound(0));
+  if(cut) {
+   interval.cuts=DCRAffineMaster::append(interval.cuts,*cut);
+   ++f_profile.affine_cuts;
+   count_certified_cut();
+  }
+ }
+ if(f_node_reopt)interval.lb=std::max(interval.lb,DCRAffineMaster::minimum(interval.cuts,a,b,&interval.arg));
+ return interval;
+}
 
 void SFDCRBRelaxationSolver::refine_lb( bool cutoff_only , int max_splits ,
                                         double max_seconds )
@@ -1313,9 +1410,9 @@ void SFDCRBRelaxationSolver::refine_lb( bool cutoff_only , int max_splits ,
  auto & Q = v_bound_intervals;
  int interval_solves = 0;
  auto push = [ & ]( double a , double b ) {
-  const double lb = interval_lb( a , b );
+  auto interval=certify_interval(a,b);
   ++interval_solves;
-  Q.push_back( { a , b , lb } );
+  Q.push_back(std::move(interval));
   std::push_heap( Q.begin() , Q.end() , cmp );
   };
 
@@ -1403,7 +1500,8 @@ void SFDCRBRelaxationSolver::refine_lb( bool cutoff_only , int max_splits ,
    // A parent's certificate remains valid, but the child's restriction may
    // strengthen it without another split. Refresh only the weakest leaf;
    // keep the covering heap unchanged if the oracle fails or is interrupted.
-   const double lb = interval_lb(top.a,top.b);
+   auto refreshed=certify_interval(top.a,top.b,top.cuts);
+   const double lb = refreshed.lb;
    ++interval_solves;
    ++f_profile.interval_refreshes;
    if( std::isnan(lb) || lb == -SMSpp_di_unipi_it::Inf<OFValue>() ) {
@@ -1413,6 +1511,7 @@ void SFDCRBRelaxationSolver::refine_lb( bool cutoff_only , int max_splits ,
    std::pop_heap(Q.begin(),Q.end(),cmp);
    Q.back().lb = std::max(top.lb,lb);
    Q.back().stale = false;
+   Q.back().cuts=std::move(refreshed.cuts);
    std::push_heap(Q.begin(),Q.end(),cmp);
    continue;
   }
@@ -1442,14 +1541,20 @@ void SFDCRBRelaxationSolver::refine_lb( bool cutoff_only , int max_splits ,
    reason = "interval_narrow";
    break;
    }
-  if(!DCRCertificate::split(Q,m,[&](double a,double b) {
-      const double lb = interval_lb(a,b);
-      ++interval_solves;
-      return lb;
-     },cmp)) {
-   reason = "uncertified_child";
-   break;
+  // Prepare both children before replacing the covering parent. Immutable
+  // cut chains retain every ancestor minorant, never a sibling's cuts.
+  auto left=certify_interval(top.a,m,top.cuts);++interval_solves;
+  auto right=certify_interval(m,top.b,top.cuts);++interval_solves;
+  if(std::isnan(left.lb) || std::isnan(right.lb) ||
+     left.lb==-SMSpp_di_unipi_it::Inf<double>() ||
+     right.lb==-SMSpp_di_unipi_it::Inf<double>()) {
+   reason="uncertified_child";break;
   }
+  left.lb=std::max(left.lb,top.lb);right.lb=std::max(right.lb,top.lb);
+  Q.reserve(Q.size()+1);
+  std::pop_heap(Q.begin(),Q.end(),cmp);Q.pop_back();
+  Q.push_back(std::move(left));std::push_heap(Q.begin(),Q.end(),cmp);
+  Q.push_back(std::move(right));std::push_heap(Q.begin(),Q.end(),cmp);
   ++splits;
   if(!cutoff_only) ++f_node_refine_splits;
   ++it;
