@@ -312,22 +312,23 @@ public:
    BenBound::setRminHint( f_last_rmin );
 
   // then (try to) solve the SingleFlowDCR
-  static const bool stats_on = ( std::getenv( "SFDCR_STATS" ) != nullptr );
+  const bool stats_on = ( f_log_verb > 0 );
   const auto stat_t0 = std::chrono::steady_clock::now();
   BenBound::setCheckPartition( stats_on );
   BenBound::Solve();
   BenBound::DCRstopTime();
   if( stats_on )
-   std::cout << "BENSTAT time "
-             << std::chrono::duration< double >(
-                         std::chrono::steady_clock::now() - stat_t0 ).count()
-             << " benders " << BenBound::getNumIterationBender() << " lagr "
-             << BenBound::getNumIterationLagr() << " seeded " << stat_seeded
-             << " hint " << BenBound::getHintUsed() << " lb " << get_lb()
-             << " ub " << get_ub() << " pen_shift " << f_pen_shift
-             << " negcyc " << f_pen_negcycle << " subint "
-             << BenBound::getNumSubIntervals() << " unsorted "
-             << BenBound::getUnsortedSplits() << std::endl;
+   ( f_log ? *f_log : std::cout )
+    << "BENSTAT time "
+    << std::chrono::duration< double >(
+        std::chrono::steady_clock::now() - stat_t0 ).count()
+    << " benders " << BenBound::getNumIterationBender() << " lagr "
+    << BenBound::getNumIterationLagr() << " seeded " << stat_seeded
+    << " hint " << BenBound::getHintUsed() << " lb " << get_lb()
+    << " ub " << get_ub() << " pen_shift " << f_pen_shift
+    << " negcyc " << f_pen_negcycle << " subint "
+    << BenBound::getNumSubIntervals() << " unsorted "
+    << BenBound::getUnsortedSplits() << std::endl;
   f_held_solved = true;
   f_last_solved = f_skip_same;     // f_last_inst is the instance solved
   f_last_rmin = BenBound::getr_min();
@@ -493,6 +494,12 @@ public:
   }
 
  /// the int parameter of the solver
+ /** Besides its own ones, the solver uses the intLogVerb of Solver: if it
+  * is positive, every compute() checks that the partition of the range of
+  * r_min stays sorted [see BenBound::setCheckPartition()] and prints one
+  * "BENSTAT" line with its time, its Benders and Lagrangian iterations and
+  * its bounds, on the stream of set_log() if one has been given, on
+  * std::cout otherwise. It is 0 by default. */
  enum int_par_type_SFDCRB {
   intReuseCuts = intLastAlgPar ,   ///< 0/1: see set_reuse_cuts() [0]
   intWarmLambda ,                  ///< 0/1: see BenBound::setWarmLambda() [0]
@@ -517,6 +524,8 @@ public:
    f_skip_same = ( value != 0 );
   else if( par == intRminStart )
    f_rmin_start = ( value != 0 );
+  else if( par == intLogVerb )
+   f_log_verb = value;
   else
    Solver::set_par( par , value );
   }
@@ -540,6 +549,8 @@ public:
    return( f_skip_same ? 1 : 0 );
   if( par == intRminStart )
    return( f_rmin_start ? 1 : 0 );
+  if( par == intLogVerb )
+   return( f_log_verb );
   return( Solver::get_int_par( par ) );
   }
 
@@ -1067,6 +1078,7 @@ private:
  double f_pen_shift = 0;              ///< see set_fixed_costs()
  Index f_pen_negcycle = 0;            ///< see set_fixed_costs()
  bool f_warm = false;                 ///< see intWarmLambda
+ int f_log_verb = 0;                  ///< see intLogVerb
  BenBound::CutMemory mem_last;        ///< cuts of the last compute()
  BenBound::CutMemory mem_base;        ///< cuts valid for most costs
  Index f_reuse_tried = 0;

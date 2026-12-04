@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- the statistics of `SingleFlowDCRBendersSolver`, with the check of the
+  partition of `BenBound::setCheckPartition()`, are asked by a positive
+  `intLogVerb` and printed on its log, or on `std::cout` if it has none,
+  rather than by the environment variable `SFDCR_STATS`
+
 - the makefiles give the shared library of the module by default, a DLL on
   Windows, as CMake does, and its objects with `SMSppSTATIC` [see
   `lib/makefile-shared` of SMS++]
