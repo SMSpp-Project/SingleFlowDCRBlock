@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `tools/makefile`, which builds the converter `dcr2nc4` with `makefile-c`
+
 ### Changed
 
 - the statistics of `SingleFlowDCRBendersSolver`, with the check of the
