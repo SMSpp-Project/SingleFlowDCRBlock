@@ -1964,12 +1964,10 @@ public:
 
  std::vector< FRowConstraint> E;   ///< the static flow conservation constrs.
  std::vector< LB0Constraint > UB;
- /**< the static bound constraints on the flow; NOTE: unlike in MCFBlock,
-  * generate_abstract_constraints() does currently *not* construct/add UB
-  * (the arc-capacity link between X[i,j] and R[i,j] being instead enforced
-  * via Indicator_cnst_r1), even though it does set the AR & HasBnd bit; the
-  * chg_ucap[s]() update Indicator_cnst_r1, the delay row and the r_min
-  * big-M rows rather than this unused legacy vector. */
+ /**< Explicit 0 <= r[a] <= U[a] bounds, implied by the routing link.
+  * They expose the finite rate domain to BoxSolver and LDRS conditional
+  * objective bounds. Capacity edits update both UB and the linking/delay
+  * rows; these bounds do not force any routing variable to one. */
 
  FRowConstraint DCR_cnst;  ///< the end-to-end DCR delay constraint
 
@@ -2609,11 +2607,10 @@ class DCRSolution : public Solution
  void serialize( netCDF::NcGroup & group ) const override final;
 
 /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -*/
- /// returns a new DCRSolution with v_r scaled by the given factor
- /** Returns a new (empty, i.e., with the same "shape" but no meaningful
-  * value in v_x) DCRSolution obtained by copying v_x unchanged and scaling
-  * every entry of v_r by factor; note that the routing variables, being
-  * binary, are *not* scaled. */
+ /// returns a new DCRSolution with routing and rates scaled by factor
+ /** Preserves the shape and scales every saved coordinate. A convex
+  * combination represents a point of the relaxation, so routing values
+  * may be fractional even though each original path is integral. */
 
  DCRSolution * scale( double factor ) const override final;
 
@@ -2621,10 +2618,9 @@ class DCRSolution : public Solution
  /// adds (a multiple of) another DCRSolution to this one
  /** Combines this DCRSolution with the one pointed by solution (which must
   * actually be a DCRSolution, and have vectors of the same size, otherwise
-  * exception is thrown): each entry of v_x is replaced with the maximum of
-  * the two corresponding entries (a reasonable way of "summing" 0/1
-  * routing decisions), while each entry of v_r is incremented by the
-  * corresponding entry of solution scaled by multiplier. */
+  * exception is thrown). Every saved routing and rate coordinate is
+  * incremented by the corresponding coordinate of solution times
+  * multiplier, as required by Solution's linear-combination interface. */
 
  void sum( const Solution * solution , double multiplier ) override final;
 

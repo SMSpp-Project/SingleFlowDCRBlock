@@ -63,6 +63,7 @@
 #include "Solver.h"
 
 #include "Configuration.h"
+#include "BoxSolver.h"
 
 #include <cmath>
 
@@ -1464,6 +1465,48 @@ static Modification::ModConcern expected_changes( int t )
  * rate: 8 the first, 8 each of the other two. ERA-I takes, among the paths
  * of least delay for each candidate r_min, the cheapest one. */
 
+static void test_objective_cost_mapping( void )
+{
+ Net g; g.n=3;g.s=0;g.t=2;g.rate=1;g.burst=1;g.deadline=100;
+ g.ndel.assign(3,0);g.arc(0,1,8,1);g.arc(1,2,8,2);g.arc(0,2,8,3);
+ SingleFlowDCRBlock block;load(block,g);
+ block.generate_abstract_variables();block.generate_objective();
+ auto function=dynamic_cast<LinearFunction *>(
+  dynamic_cast<FRealObjective *>(block.get_objective())->get_function());
+ function->add_variable(block.i2p_x(0),-5,eModBlck);
+ // The routing coefficient is outside the physical rate-cost vector.
+ function->modify_coefficients({7,-4},Block::Subset{0,3},true,eModBlck);
+ check(block.get_C(0)==7 && block.get_C(1)==2 && block.get_C(2)==3 &&
+       block.get_x_obj_coeff(0)==-4,"mixed Objective subset corrupts rate costs");
+ function->modify_coefficients({11,12,13,-8},Block::Range(0,4),eModBlck);
+ check(block.get_C(0)==11 && block.get_C(1)==12 && block.get_C(2)==13 &&
+       block.get_x_obj_coeff(0)==-8,"mixed Objective range corrupts rate costs");
+ function->modify_coefficient(3,-9,eModBlck);
+ check(block.get_C(0)==11 && block.get_C(2)==13 && block.get_x_obj_coeff(0)==-9,
+       "routing-only Objective update changes physical rate costs");
+ // Exercise identity mapping when rate variables no longer lead the
+ // Objective, in the order of the physical arcs.
+ function->remove_variables(Block::Range(0,4),eNoBlck);
+ function->add_variables({{block.i2p_r(2),13},{block.i2p_x(0),-9},
+                          {block.i2p_r(0),11},{block.i2p_r(1),12}},eNoBlck);
+ function->modify_coefficients({17,-6,19},Block::Subset{0,1,2},true,eModBlck);
+ check(block.get_C(0)==19 && block.get_C(1)==12 && block.get_C(2)==17 &&
+       block.get_x_obj_coeff(0)==-6,"reordered Objective positions treated as arcs");
+ block.chg_cost(23,0,eModBlck);
+ check(function->get_coefficient(2)==23 && function->get_coefficient(0)==17 &&
+       block.get_x_obj_coeff(0)==-6,"physical scalar cost updates the wrong variable");
+ block.chg_costs(SingleFlowDCRBlock::Vec_double{29,31},Block::Range(0,2),eModBlck);
+ check(function->get_coefficient(2)==29 && function->get_coefficient(3)==31,
+       "physical cost range fails on reordered Objective");
+ block.chg_costs(SingleFlowDCRBlock::Vec_double{37,41},Block::Subset{2,0},false,eModBlck);
+ check(function->get_coefficient(0)==37 && function->get_coefficient(2)==41 &&
+       block.get_x_obj_coeff(0)==-6,"physical cost subset fails on reordered Objective");
+ bool rejected=false;
+ try {block.chg_costs(SingleFlowDCRBlock::Vec_double{1},Block::Subset{3},true);}
+ catch(const std::invalid_argument &) {rejected=true;}
+ check(rejected,"out-of-range physical cost subset is accepted");
+}
+
 static void test_block_modifications( void )
 {
  for( int type = SingleFlowDCRBlockMod::eChgCost ;
@@ -1655,6 +1698,11 @@ public:
  bool has_fresh_instance() const { return( f_instance_fresh ); }
  bool allows_pair() { return path_pair_legal(); }
  bool usable_pair() { return has_usable_path_pair(); }
+ bool pair_rollback_test() {
+  BenBound::BranchPaths good;good.available=true;good.plus={0,1};good.minus={2};
+  if(!select_branch_pair(good))return false;
+  good.plus={-1};return !select_branch_pair(good) && has_usable_path_pair();
+ }
  bool infer_routing(std::vector<bool> & routing) {
   return infer_fixed_routing(routing)!=RoutingFix::None;
  }
@@ -1755,6 +1803,52 @@ static void test_block_path_domain()
  check(status==Solver::kOK && rs.get_lb()<=8.33+1e-6,
        "RaBAX boundary: interpolation stalls or publishes an invalid bound");
  b.unregister_Solver(&rs);
+}
+
+static void test_rate_bounds()
+{
+ Net g;g.n=3;g.s=0;g.t=2;g.rate=1;g.deadline=100;g.ndel.assign(3,0);
+ g.arc(0,1,8,2);g.arc(1,2,5,-3);g.arc(0,2,4,1);
+ SingleFlowDCRBlock blk;load(blk,g);blk.generate_abstract_constraints();blk.generate_objective();
+ BoxSolver box;blk.register_Solver(&box);
+ auto upper=[&]() {box.compute();return box.get_opposite_value();};
+ auto bounds_match=[&]() {
+  for(unsigned a=0;a<blk.get_NArcs();++a)
+   if(blk.i2p_ub(a)->get_active_var(0)!=blk.i2p_r(a) ||
+      blk.i2p_ub(a)->get_rhs()!=blk.get_U(a))return false;
+  return true;
+ };
+ check(bounds_match() && near(upper(),20),
+       "rate bounds: opposite box objective must be finite, including signed costs");
+ blk.generate_abstract_constraints();
+ check(bounds_match() && near(upper(),20),"rate bounds: repeated generation changes bounds");
+ blk.chg_ucap(10,0);
+ check(bounds_match() && near(upper(),24),"rate bounds: scalar capacity update is stale");
+ std::vector<double> capacities{6,7,9};
+ blk.chg_ucaps(Block::MF_dbl_sp(capacities),Block::Range(0,3));
+ check(bounds_match() && near(upper(),21),"rate bounds: range capacity update is stale");
+ capacities={6,11}; // include one unchanged entry in an ordered subset
+ blk.chg_ucaps(Block::MF_dbl_sp(capacities),Block::Subset{0,2},true);
+ check(bounds_match() && near(upper(),23),"rate bounds: filtered subset capacity update is stale");
+ capacities={5,4};
+ blk.chg_ucaps(Block::MF_dbl_sp(capacities),Block::Subset{2,0},false);
+ check(bounds_match() && near(upper(),13),"rate bounds: unordered subset capacity update is stale");
+ // Editing the explicit abstract bound must update the physical capacity
+ // and its other abstract rows too, including a later undo.
+ blk.i2p_ub(0)->set_rhs(3);
+ std::vector<double> x{1,0,0},r{3.5,0,0};blk.set_x(x.begin());blk.set_r(r.begin());
+ check(bounds_match() && blk.get_U(0)==3 && near(upper(),11) &&
+       !blk.link_feasible(0,true) && !blk.bound_feasible(0,true),
+       "rate bounds: abstract capacity edit did not update physical/linking bounds");
+ blk.i2p_ub(0)->set_rhs(8);
+ check(bounds_match() && near(upper(),21) && blk.link_feasible(0,true),
+       "rate bounds: abstract capacity undo is stale");
+ blk.close_arc(0);check(std::isfinite(upper()),"rate bounds: closed arc loses finite box bound");
+ blk.open_arc(0);check(bounds_match(),"rate bounds: reopening changes physical capacity");
+ blk.unregister_Solver(&box);
+ load(blk,g);blk.generate_abstract_constraints();blk.generate_objective();blk.register_Solver(&box);
+ check(bounds_match() && near(upper(),20),"rate bounds: reload retains stale rate constraints");
+ blk.unregister_Solver(&box);
 }
 
 static void test_rabax_fixed_rates()
@@ -2659,6 +2753,32 @@ static void test_certified_affine_cuts()
  }
 }
 
+static void test_bidirectional_and_rate_cache()
+{
+ std::mt19937 rng(914021);
+ for(int trial=0;trial<400;++trial) {
+  std::vector<SPT::SPTLink> links{{0,6,10,0}};
+  for(int a=0;a<25;++a)links.push_back({int(rng()%7),int(rng()%7),double(rng()%21)/4,0});
+  SPT cold,warm;cold.LoadProblem(7,int(links.size()),links,0,6);cold.Solve();
+  warm.LoadProblem(7,int(links.size()),links,0,6);warm.setBidirectional(true);warm.setCutoffPath({0});warm.Solve();
+  check(warm.getStatus()==SPT::OK && near(warm.getDistance(),cold.getDistance()),
+        "bidirectional: wrong optimum with cycles/ties/parallel arcs");
+  check(warm.getReoptStats().bidirectional_searches==1,"bidirectional: search not used");
+  const auto a=cold.getLabel(),b=warm.getLabel();
+  for(std::size_t v=0;v<a.size();++v)check(near(a[v],b[v]),"bidirectional: lazy labels wrong");
+ }
+ Net g=base_path();SingleFlowDCRBlock b;load(b,g);InspectRelaxation solver;b.register_Solver(&solver);
+ std::ostringstream log;solver.set_log(&log);
+ check(solver.compute()==Solver::kOK,"path cache: first solve failed");
+ const double old=solver.get_ub();log.str("");log.clear();
+ check(solver.compute()==Solver::kOK && near(solver.get_ub(),old) &&
+       log.str().find(" rate_cache_hits=1 ")!=std::string::npos,"path cache: repeated route not reused");
+ b.chg_cost(g.cost[0]+1,0);log.str("");log.clear();
+ check(solver.compute()==Solver::kOK && solver.get_ub()>old &&
+       log.str().find(" rate_cache_hits=0 ")!=std::string::npos,"path cache: model change kept stale rates/cost");
+ b.unregister_Solver(&solver);
+}
+
 static void test_certified_envelope_minimum()
 {
  std::mt19937 rng(47219);
@@ -2685,6 +2805,39 @@ static void test_certified_envelope_minimum()
   check(arg>=a && arg<=b && lower<=reference+tolerance && lower>=reference-tolerance,
         "certified envelope: wrong minimum or argument");
   check(std::abs(value(arg)-reference)<=tolerance,"certified envelope: argument is not a minimizer");
+ }
+}
+
+static void test_reoptimization_strategies()
+{
+ for(int mode=0;mode<=2;++mode) {
+  Net g;g.n=3;g.s=0;g.t=2;g.rate=1;g.burst=1;g.deadline=10;g.ndel.assign(3,0);
+  g.arc(0,1,100,1);g.arc(1,2,4,1);g.arc(0,2,3,3);g.arc(0,2,2,5);
+  SingleFlowDCRBlock b;load(b,g);InspectRelaxation s;b.register_Solver(&s);
+  check(s.get_dflt_int_par(s.intReoptStrategy)==2 &&
+        s.int_par_str2idx("intReoptStrategy")==s.intReoptStrategy,
+        "reopt strategy: parameter mapping/default");
+  bool rejected=false;try{s.set_par(s.intReoptStrategy,3);}catch(const std::invalid_argument &){rejected=true;}
+  check(rejected,"reopt strategy: accepted invalid value");
+  s.set_par(s.intReoptStrategy,mode);s.set_par(s.intMaxCuts,8);
+  check(s.get_int_par(s.intReoptStrategy)==mode && s.compute()==Solver::kOK &&
+        s.has_true_var_solution() && s.get_lb()<=2+1e-6,
+        "reopt strategy: invalid solve or bound");
+  if(mode==2) {
+   check(s.pair_rollback_test(),"branch selection: cached witness destroyed valid pair");
+   const auto parent=s.master_signature();
+   for(const auto & piece:parent)
+    check(std::get<1>(piece)<=4,"reopt strategy: domain exceeds widest path");
+   SingleFlowDCRBlockChange close(SingleFlowDCRBlockChange::eCloseArc,0);
+   auto undo=s.apply(&close,true);
+   check(s.compute()==Solver::kOK && s.get_lb()<=3+1e-6,
+         "reopt strategy: invalid restricted-domain bound");
+   for(const auto & piece:s.master_signature())
+    check(std::get<1>(piece)<=3,"reopt strategy: child kept impossible capacity domain");
+   s.apply(undo);delete undo;
+   check(s.master_signature()==parent,"reopt strategy: domain restriction escaped undo");
+  }
+  b.unregister_Solver(&s);
  }
 }
 
@@ -2759,7 +2912,7 @@ static void test_validated_lambda_restart()
  for(int trial=0;trial<100;++trial) {
   Net g=random_net(rng,5,10);g.rate=.5;g.burst=.5;g.deadline=2;
   for(auto & c:g.cost)c+=.25;
-  DCRLagrangianSolver solver;solver.setReoptimization(true);
+  DCRLagrangianSolver solver;solver.setReoptimization(true);solver.setDualConfirmations(trial%2?2:0);solver.setBidirectional(trial%2);
   std::shared_ptr<const DCRLagrangianSolver::RestartMemory> parent;
   for(int step=0;step<5;++step) {
    DCRData data;fill(data,g);const double z=step==3?1.:.5;
@@ -2812,7 +2965,7 @@ static void test_validated_lambda_restart()
  // Continuous rates: even a single path has a curved dual. A cached
  // supporting line must never be treated as an actual dual evaluation.
  Net g;g.n=2;g.s=0;g.t=1;g.rate=1;g.burst=0;g.deadline=.6;g.ndel.assign(2,0);g.arc(0,1,10,1);
- DCRData data;fill(data,g);DCRLagrangianSolver solver;solver.setReoptimization(true);
+ DCRData data;fill(data,g);DCRLagrangianSolver solver;solver.setReoptimization(true);solver.setDualConfirmations(2);solver.setBidirectional(true);
  solver.LoadProblem(2,1,data.flow,data.links.data(),data.nodes.data(),1,1);solver.Solve();
  check(solver.getStatus()==DCRLagrangianSolver::OK && near(solver.getObjVal(),2.,1e-7),
        "lambda pool: cold continuous dual failed");
@@ -2833,7 +2986,7 @@ static void test_capacity_rate_candidate()
  // becomes delay-feasible at r_min >= 4.
  Net g;g.n=8;g.s=0;g.t=7;g.rate=.5;g.burst=1;g.deadline=2;g.ndel.assign(8,0);
  g.arc(0,7,2,1);for(int i=0;i<7;++i)g.arc(i,i+1,8,1);
- DCRData data;fill(data,g);DCRLagrangianSolver solver;solver.setReoptimization(true);
+ DCRData data;fill(data,g);DCRLagrangianSolver solver;solver.setReoptimization(true);solver.setDualConfirmations(2);solver.setBidirectional(true);
  solver.LoadProblem(g.n,g.m(),data.flow,data.links.data(),data.nodes.data(),1,1);
  solver.Solve();const double before=solver.getObjVal();
  check(!solver.feasibleRateCandidate(.5,.9),"rate recovery: proposed a point below feasibility");
@@ -2859,7 +3012,9 @@ int main( void )
  test_incremental_spt_trees();
  test_repair_cutoff_and_lazy_labels();
  test_certified_affine_cuts();
+ test_bidirectional_and_rate_cache();
  test_certified_envelope_minimum();
+ test_reoptimization_strategies();
  test_unified_master_state();
  test_validated_lambda_restart();
  test_capacity_rate_candidate();
@@ -2873,6 +3028,7 @@ int main( void )
  test_block_defaults();
  test_block_serialize();
  test_block_feasible_instance();
+ test_objective_cost_mapping();
  test_block_modifications();
  test_block_fixing();
  test_block_change();
@@ -2884,6 +3040,7 @@ int main( void )
  test_shifted_certificate();
  test_rabax_negative_cycles();
  test_block_path_domain();
+ test_rate_bounds();
  test_rabax_fixed_rates();
  test_routing_presolve();
  test_rabax_random_binary();

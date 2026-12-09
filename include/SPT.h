@@ -132,6 +132,7 @@ public:
   std::vector<double> distance;
   std::vector<int> predecessor;
   bool exact = false;
+  std::vector<std::vector<int>> children;
  };
  struct State {
   int nodes = 0, source = -1, sink = -1;
@@ -144,13 +145,16 @@ public:
   std::size_t affected_nodes = 0, rejected = 0, cutoffs = 0;
   std::size_t tree_builds = 0;
   std::size_t detours = 0;
-  std::size_t partial_repairs = 0, repair_pruned = 0;
+  std::size_t partial_repairs = 0, repair_pruned = 0, bidirectional_searches = 0;
  };
- void setArcIds(const std::vector<int> & ids) { arc_ids = ids; }
+ void setArcIds(const std::vector<int> & ids) {
+  if(arc_ids!=ids) {arc_ids=ids;mapped_state.reset();mapping_checked=false;}
+ }
  void setWarmState(std::shared_ptr<const State> state) { warm_state=std::move(state); }
  std::shared_ptr<const State> getState(bool backward = true);
  const ReoptStats & getReoptStats() const { return reopt_stats; }
  /// A surviving path is only an upper bound; it never replaces an SP solve.
+ void setBidirectional(bool on) {bidirectional=on;}
  void setCutoffPath(const std::vector<int> & path) { cutoff_path=path; }
  double getDistance() const;
 
@@ -271,7 +275,7 @@ private:
  /// without it, finding the arcs leaving a node requires scanning all of
  /// Links, turning what should be an O( out-degree ) step into an
  /// O( numLinks ) one repeated for every node dequeued
- std::vector< std::vector< int > > adjOut;
+ std::vector< std::vector< int > > adjOut,adjIn;
  std::vector<int> arc_ids, predecessor_arc;
  TreeState backward_tree;
  bool forward_exact = false;
@@ -281,8 +285,14 @@ private:
  bool repair_from(const State & state, bool backward, TreeState & result,
                   std::vector<int> & path, std::size_t & affected,
                   bool allow_cutoff = false);
+ std::shared_ptr<const State> mapped_state;
+ std::vector<int> current_of_old,old_of_current;
+ bool mapping_checked=false,mapping_valid=false;
+ bool prepare_repair_mapping();
  bool try_repair();
  bool try_cutoff();
+ bool bidirectional=false;
+ bool try_bidirectional();
  std::vector<int> detour_path();
  void ensure_forward_labels();
 

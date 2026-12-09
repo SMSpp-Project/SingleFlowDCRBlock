@@ -28,6 +28,13 @@ add_test(NAME ${modName}_unit_test
          COMMAND ${modName}_unit_test
          WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
+# ----- DCRSolution_combination_test --------------------------------------- #
+
+add_executable(DCRSolution_combination_test solution_combination.cpp)
+target_link_libraries(DCRSolution_combination_test PRIVATE SMS++::SingleFlowDCRBlock)
+smspp_copy_runtime(DCRSolution_combination_test)
+add_test(NAME DCRSolution_combination_test COMMAND DCRSolution_combination_test)
+
 # ----- the label of this module's tests ------------------------------------ #
 
 # The label lets the module CI select exactly the tests exercising this module

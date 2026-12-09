@@ -7,7 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `tools/makefile`, which builds the converter `dcr2nc4` with `makefile-c`
+- regression tests for solution combinations, objective coefficient mapping,
+  rate-bound updates and adaptive reoptimization
+
 ### Changed
+
+- the statistics of `SingleFlowDCRBendersSolver`, with the check of the
+  partition of `BenBound::setCheckPartition()`, are asked by a positive
+  `intLogVerb` and printed on its log, or on `std::cout` if it has none,
+  with `SFDCR_STATS` retained as an alternative way to enable them
+
+- configurable reoptimization strategies, with an adaptive certified master,
+  bidirectional shortest-path search and fixed-path rate caching
 
 - the makefiles give the shared library of the module by default, a DLL on
   Windows, as CMake does, and its objects with `SMSppSTATIC` [see
@@ -21,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compiler [see `SMSppModule.cmake` of SMS++]; CMake 3.24 or later is needed
 
 ### Fixed
+
+- preserve fractional routing when scaling and combining `DCRSolution` objects
+- map objective coefficient updates by variable identity, including mixed or
+  reordered rate/routing objectives
+- expose finite rate bounds for Lagrangian infeasibility certificates and keep
+  capacity bounds and linking rows aligned after physical or abstract edits
+- propagate the resolved multi-flow feasibility tolerance to commodity checks
 
 - `BenBound::seedCuts()` gives a subinterval of the new partition the cuts of
   every old subinterval it has a point in common with, the first one with its

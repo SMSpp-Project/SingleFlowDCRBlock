@@ -144,7 +144,11 @@ public:
  /// restart, parent state/valid fathoming flags and exact fixed-cost SPT repair.
  enum { intRefineSplits = SingleFlowDCRBendersSolver::intMaxCuts + 1,
         intRefineStall, intRoutingFallback, intInheritBounds, intInitialCuts,
-        intNodeReopt,
+        /// intReoptStrategy: 0 legacy outer search, 1 original unified master,
+        /// 2 adaptive unified master (default). intNodeReopt=0 disables acceleration.
+        /// intSPTSearch [1]: 0 previous A*, 1 bidirectional, within strategy 2.
+        /// intDualConfirmations [0]: bounded extra midpoint trials, zero disables.
+        intNodeReopt, intReoptStrategy, intSPTSearch, intDualConfirmations,
         intLastRABaX };
  enum { dblRefineTime = Solver::dblLastAlgPar, dblLastRABaX };
  void set_par( idx_type par , int value ) override;
@@ -363,6 +367,7 @@ protected:
  /// Unit path domain; the graph itself need not be acyclic.
  bool path_pair_legal();
  bool has_usable_path_pair();
+ bool select_branch_pair(const BenBound::BranchPaths & sample);
  enum class RoutingFix { None, UniquePath };
  RoutingFix infer_fixed_routing(std::vector<bool> & routing);
  int solve_fixed_routing(const std::vector<bool> & routing);
@@ -421,6 +426,10 @@ private:
  std::vector< CertificateFrame > v_certificate_parents;
  bool f_inherit_bounds = true;
  bool f_node_reopt = true;
+ // 0: legacy outer search, 1: original unified master, 2: adaptive unified master.
+ int f_reopt_strategy = 2;
+ int f_spt_search = 1;
+ int f_dual_confirmations = 0;
  std::shared_ptr<const DCRLagrangianSolver::RestartMemory> f_saved_lagrangian,f_saved_interval;
  std::atomic< std::size_t > f_model_revision{ 0 };
  std::size_t f_certificate_model_revision = 0;
@@ -428,6 +437,13 @@ private:
  /// Reuse oracle/vector workspace; LoadProblem resets every solution and cut.
  DCRLagrangianSolver f_interval_solver;
  std::shared_ptr< const CertificateFrame::Primal > f_saved_primal;
+ struct FixedPathMemory {
+  std::vector<Index> arcs;
+  SingleFlowDCRBlock::Vec_double rates;
+  double cost,bound;
+  std::size_t revision;
+ };
+ std::vector<FixedPathMemory> f_path_rates;
  std::size_t f_partition_revision = std::numeric_limits<std::size_t>::max();
  bool f_bound_only = true; ///< BenBound has not been solved for this node
 
@@ -449,6 +465,7 @@ private:
   double propagation_seconds = 0;
   std::size_t probes = 0 , refine_calls = 0 , interval_solves = 0;
   std::size_t affine_cuts = 0;
+  std::size_t rate_cache_hits=0,rate_cache_misses=0,heap_updates=0;
   std::size_t master_steps=0,reused_samples=0,retained_fathomed=0,reactivated=0;
   std::size_t refine_splits = 0;
   std::size_t interval_refreshes = 0;

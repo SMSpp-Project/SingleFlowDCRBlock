@@ -447,7 +447,11 @@ class MultiFlowDCRBlock : public Block
   * - otherwise, f_BlockConfig->f_is_feasible_Configuration, tested against
   *   the same two types;
   *
-  * - otherwise, the tolerance is 0 and the violation is relative.
+  * - otherwise, the tolerance is Block::DefaultFeasTol and the violation
+  *   is relative.
+  *
+  * The resolved configuration is also passed to every commodity, so that
+  * capacities and physical delays are checked at the same tolerance.
   *
   * Note that \p useabstract plays no part in the check of MCs, as
   * RowConstraint::is_feasible() is always applied to the abstract

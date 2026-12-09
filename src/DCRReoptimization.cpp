@@ -148,7 +148,7 @@ void DCRLagrangianSolver::solve_reoptimized()
  spt.LoadProblem(numNodes,cardRedGraph,Linksp,Flow.sourcenode,Flow.sinknode);
  spt.setDeadline(getDeadline());
  bool have_positive=false,have_negative=false;
- bool evaluated_zero=false;
+ bool evaluated_zero=false;unsigned confirmations=0;
  auto evaluate=[&](double value) {
   checkDeadline();lambda=value;setSPTcosts();spt.updCosts(Linksp);
   if(!solveSPT()) return false;
@@ -285,6 +285,12 @@ void DCRLagrangianSolver::solve_reoptimized()
    if(model_upper<Inf<double>() && (lambda>0 || optBeta<=0)) {
     InterVal=model_upper;
     if(InterVal-ObjVal<=eps*std::max(1.0,std::abs(InterVal))) {
+     if(confirmations<dual_confirmations && positive_at>=0 && negative_at<Inf<double>() &&
+        std::abs(optBeta)>eps*std::max(1.0,Flow.deadline) &&
+        negative_at-positive_at>eps*std::max({1.0,std::abs(positive_at),std::abs(negative_at)})) {
+      next=positive_at+(negative_at-positive_at)/2;
+      ++confirmations;++restart_stats.dual_confirmations;continue;
+     }
      lagstat=OK;solvedflag=inizialflag=1;
      if(!evaluated_zero)++restart_stats.without_zero;
      recordWarm();return;
@@ -338,7 +344,7 @@ void DCRLagrangianSolver::solve_reoptimized()
   trial*=2;
  }
  if(optBeta!=0) {
-  double previous=-1;unsigned stagnant=0;
+  double previous=-1;unsigned stagnant=0;bool midpoint=false;
   for(unsigned iteration=0;iteration<4096;++iteration) {
    checkDeadline();
    const long double denominator=static_cast<long double>(pCut.m)-mCut.m;
@@ -352,15 +358,22 @@ void DCRLagrangianSolver::solve_reoptimized()
    // Keep the true model upper bound when safeguarding the trial.
    InterVal=std::nextafter(double(upper),Inf<double>());
    double next=double(crossing);
-   if(!std::isfinite(next) || next<lo || next>hi || next==previous)
+   if(midpoint || !std::isfinite(next) || next<lo || next>hi || next==previous)
     next=lo+(hi-lo)/2;
+   midpoint=false;
    if(next==previous) {
     if(++stagnant>2) {lagstat=Error;return;}
    } else stagnant=0;
    previous=next;
    if(!evaluate(std::max(0.0,next))) return;
    const double tolerance=eps*std::max(1.0,std::abs(InterVal));
-   if(InterVal-ObjVal<=tolerance || optBeta==0) break;
+   if(optBeta==0)break;
+   if(InterVal-ObjVal<=tolerance) {
+    if(confirmations<dual_confirmations && std::abs(optBeta)>eps*std::max(1.0,Flow.deadline) &&
+       hi-lo>eps*std::max({1.0,std::abs(lo),std::abs(hi)})) {
+     midpoint=true;++confirmations;++restart_stats.dual_confirmations;
+    } else break;
+   }
    if(iteration==4095) {lagstat=Error;return;}
   }
  }

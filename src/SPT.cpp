@@ -111,6 +111,7 @@ void SPT::LoadProblem( int nnodes , int nlinks , std::vector< SPTLink > links ,
 void SPT::updCosts( std::vector< SPTLink > links )
 {
  int i;
+ mapping_checked=false;
 
  Sol.clear();
  DualSol.clear();
@@ -312,9 +313,10 @@ void SPT::copyDataArrays( std::vector< SPTLink > links )
   }
 
  adjOut.clear();
- adjOut.resize( numNodes );
+ adjOut.resize( numNodes );adjIn.assign(numNodes,{});
  for( j = 0 ; j < numLinks ; j++ )
-  adjOut[ Links[ j ].startnode ].push_back( j );
+ {adjOut[ Links[ j ].startnode ].push_back( j );
+  adjIn[ Links[ j ].endnode ].push_back( j );}
  }
 
 /*--------------------------------------------------------------------------*/
@@ -329,8 +331,9 @@ void SPT::clean_up()
  Sol.clear();
  //cout<<"DualSol"<<endl;
  DualSol.clear();
- adjOut.clear();
+ adjOut.clear();adjIn.clear();
  arc_ids.clear();predecessor_arc.clear();backward_tree={};
+ mapped_state.reset();current_of_old.clear();old_of_current.clear();mapping_checked=false;
  forward_exact=false;warm_state.reset();cutoff_path.clear();
  }
 

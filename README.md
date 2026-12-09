@@ -56,6 +56,13 @@ which `SingleFlowDCRBendersSolver` is built.
 See the documentation of each class for the details of the model and of the
 algorithms.
 
+The abstract model also exposes the implied rate bounds `0 <= r[a] <= U[a]`
+as `LB0Constraint` objects. These bounds let `BoxSolver` bound the original
+objective on its variable box, so a Lagrangian dual exceeding that finite
+conditional bound certifies infeasibility. Capacity changes keep the explicit
+bounds, routing links, delay coefficients and minimum-rate big-M rows aligned,
+including edits made through the abstract capacity constraints.
+
 
 ## Getting started
 
@@ -123,6 +130,8 @@ should be good to go. In case some of the external libraries are not at their
 default location, it should only be necessary to create the
 `../extlib/makefile-paths` out of the `extlib/makefile-default-paths-*` for
 your OS `*` and edit the relevant bits (commenting out all the rest).
+
+The makefile in `tools/` builds the converter `dcr2nc4`.
 
 Check the [SMS++ installation wiki](https://gitlab.com/smspp/smspp-project/-/wikis/Customize-the-configuration#location-of-external-libraries)
 for further details.

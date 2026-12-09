@@ -215,7 +215,7 @@ public:
   std::size_t solves=0,restarts=0,up=0,down=0,filtered=0;
   std::size_t feasibility_checks=0,feasibility_rejections=0;
   std::size_t cache_models=0,without_zero=0,warm_fallbacks=0,intermediate_cuts=0;
-  std::size_t floor_majorants=0;
+  std::size_t floor_majorants=0,dual_confirmations=0,bidirectional_searches=0;
   std::size_t partial_repairs=0,repair_pruned=0;
   std::size_t spt=0,forward_repairs=0,backward_repairs=0,cutoffs=0,tree_builds=0,detours=0;
  };
@@ -223,6 +223,8 @@ public:
   if(on!=reopt_enabled) {warmPts.clear();warmKey.clear();labels_pending=false;}
   reopt_enabled=on;
  }
+ void setDualConfirmations(unsigned count) {dual_confirmations=count;}
+ void setBidirectional(bool on) {spt.setBidirectional(on);}
  bool reoptimizationEnabled() const { return reopt_enabled; }
  std::shared_ptr<const RestartMemory> getRestartMemory() const {
   return std::make_shared<RestartMemory>(RestartMemory{warmPts,warmKey});
@@ -232,7 +234,7 @@ public:
   else {warmPts.clear();warmKey.clear();}
  }
  RestartStats getRestartStats() const {
-  auto result=restart_stats;result.tree_builds=spt.getReoptStats().tree_builds;
+  auto result=restart_stats;result.bidirectional_searches=spt.getReoptStats().bidirectional_searches;result.tree_builds=spt.getReoptStats().tree_builds;
   result.detours=spt.getReoptStats().detours;
   result.partial_repairs=spt.getReoptStats().partial_repairs;
   result.repair_pruned=spt.getReoptStats().repair_pruned;return result;
@@ -830,6 +832,7 @@ protected:
  using WarmPoint=CachedPoint;
 
  bool warmOn = false;
+ unsigned dual_confirmations=0;
  bool reopt_enabled = false;
  bool labels_pending = false;
  RestartStats restart_stats;

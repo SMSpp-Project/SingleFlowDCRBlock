@@ -585,6 +585,8 @@ public:
 /*--------------------------------------------------------------------------*/
 
 protected:
+ void setDualConfirmations(unsigned count) {lagSol.setDualConfirmations(count);}
+ void setBidirectional(bool on) {lagSol.setBidirectional(on);}
  void setNodeReoptimization(bool on) { lagSol.setReoptimization(on); }
  std::shared_ptr<const DCRLagrangianSolver::RestartMemory> getLagrangianMemory() const {
   return lagSol.getRestartMemory();

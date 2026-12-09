@@ -5,36 +5,58 @@
 #include <queue>
 #include <unordered_map>
 
+// Build the ID translation once per immutable parent/current topology pair.
+// A changed-cost solve only rechecks costs; it does not allocate hash maps.
+bool SPT::prepare_repair_mapping()
+{
+ if(!warm_state || warm_state->nodes!=numNodes || warm_state->source!=s ||
+    warm_state->sink!=t || (!arc_ids.empty() && arc_ids.size()!=Links.size()))return false;
+ const auto & old=*warm_state;
+ if(old.arc_ids.size()!=old.links.size())return false;
+ if(mapped_state!=warm_state) {
+  std::unordered_map<int,int> previous;
+  for(std::size_t a=0;a<old.arc_ids.size();++a)
+   if(!previous.emplace(old.arc_ids[a],int(a)).second)return false;
+  current_of_old.assign(old.links.size(),-1);old_of_current.assign(numLinks,-1);
+  for(int a=0;a<numLinks;++a) {
+   const auto it=previous.find(arc_ids.empty()?a:arc_ids[a]);
+   if(it==previous.end())return false;
+   if(current_of_old[it->second]>=0)return false;
+   current_of_old[it->second]=a;old_of_current[a]=it->second;
+  }
+  mapped_state=warm_state;mapping_checked=false;
+ }
+ if(!mapping_checked) {
+  mapping_checked=true;mapping_valid=true;
+  for(int a=0;a<numLinks;++a) {
+   const auto & before=old.links[old_of_current[a]];const auto & now=Links[a];
+   if(before.startnode!=now.startnode || before.endnode!=now.endnode || before.cost!=now.cost) {
+    mapping_valid=false;break;
+   }
+  }
+ }
+ return mapping_valid;
+}
+
 bool SPT::repair_from(const State & old,bool reversed,TreeState & result,
                       std::vector<int> & path,std::size_t & affected,bool allow_cutoff)
 {
  const auto & tree=reversed?old.backward:old.forward;
  if(old.arc_ids.size()!=old.links.size() || !tree.exact || tree.distance.size()!=std::size_t(numNodes) ||
     tree.predecessor.size()!=std::size_t(numNodes)) return false;
- std::unordered_map<int,int> old_pos;
- for(std::size_t i=0;i<old.arc_ids.size();++i)
-  if(!old_pos.emplace(old.arc_ids[i],int(i)).second) return false;
- std::vector<int> current_of_old(old.links.size(),-1);
- for(int a=0;a<numLinks;++a) {
-  const int id=arc_ids.empty()?a:arc_ids[a];
-  const auto it=old_pos.find(id);if(it==old_pos.end()) return false;
-  const auto & before=old.links[it->second];const auto & now=Links[a];
-  if(before.startnode!=now.startnode || before.endnode!=now.endnode ||
-     before.cost!=now.cost) return false; // costs changed: labels are stale
-  current_of_old[it->second]=a;
- }
+ if(warm_state.get()!=&old || !prepare_repair_mapping())return false;
  const int root=reversed?t:s,target=reversed?s:t;
  const double inf=Inf<double>();
- std::vector<std::vector<int>> children(numNodes),out(numNodes);
+ if(tree.children.size()!=std::size_t(numNodes))return false;
+ const auto & children=tree.children;
  std::vector<unsigned char> bad(numNodes,0);
  std::queue<int> queue;
  for(int v=0;v<numNodes;++v) {
   const int a=tree.predecessor[v];
   if(a<0) continue;
   if(a>=int(old.links.size())) return false;
-  const auto & e=old.links[a];const int parent=reversed?e.endnode:e.startnode;
+  const auto & e=old.links[a];
   if((reversed?e.startnode:e.endnode)!=v) return false;
-  children[parent].push_back(v);
   if(current_of_old[a]<0) {bad[v]=1;queue.push(v);}
  }
  while(!queue.empty()) {
@@ -83,24 +105,20 @@ bool SPT::repair_from(const State & old,bool reversed,TreeState & result,
  const bool guided=allow_cutoff && !incumbent.empty() && opposite.exact &&
                    opposite.distance.size()==std::size_t(numNodes);
  bool incomplete=false;
- for(int a=0;a<numLinks;++a) {
-  const auto & e=Links[a];out[reversed?e.endnode:e.startnode].push_back(a);
- }
+ const auto & out=reversed?adjIn:adjOut;
  using Item=std::pair<double,int>;
  std::priority_queue<Item,std::vector<Item>,std::greater<Item>> heap;
  std::vector<double> delta(numNodes,inf);
  std::vector<unsigned char> settled(numNodes,0);
  for(int v=0;v<numNodes;++v) if(!bad[v]) delta[v]=0;
- for(int a=0;a<numLinks;++a) {
+ // Only arcs entering affected vertices can seed the repair.
+ for(int v=0;v<numNodes;++v)if(bad[v])for(int a:(reversed?adjOut[v]:adjIn[v])) {
   const auto & e=Links[a];const int u=reversed?e.endnode:e.startnode;
-  const int v=reversed?e.startnode:e.endnode;
-  if(tree.distance[u]==inf) continue;
-  if(tree.distance[v]==inf) return false;
+  if(bad[u] || tree.distance[u]==inf)continue;
+  if(tree.distance[v]==inf)return false;
   const double reduced=(tree.distance[u]+e.cost)-tree.distance[v];
-  if(!std::isfinite(reduced) || reduced<0) return false;
-  if(!bad[u] && bad[v] && reduced<delta[v]) {
-   delta[v]=reduced;result.predecessor[v]=a;heap.emplace(reduced,v);
-  }
+  if(!std::isfinite(reduced) || reduced<0)return false;
+  if(reduced<delta[v]) {delta[v]=reduced;result.predecessor[v]=a;heap.emplace(reduced,v);}
  }
  while(!heap.empty()) {
   checkDeadline();const auto [value,u]=heap.top();heap.pop();
@@ -137,10 +155,11 @@ bool SPT::repair_from(const State & old,bool reversed,TreeState & result,
  for(int v=0;v<numNodes;++v) if(bad[v] && delta[v]!=inf)
   result.distance[v]=tree.distance[v]+delta[v];
  if(result.distance[root]!=0 || result.distance[target]==inf) return false;
- // Check all difference constraints before exposing a repaired certificate.
- for(const auto & e:Links) {
-  const int u=reversed?e.endnode:e.startnode,v=reversed?e.startnode:e.endnode;
-  if(result.distance[u]!=inf && result.distance[u]+e.cost<result.distance[v]) return false;
+ // Outside the affected set the old exact inequalities are unchanged.
+ // Check only arcs incident to changed labels before exposing a full tree.
+ for(int x=0;x<numNodes;++x)if(bad[x])for(const auto * list:{&adjOut[x],&adjIn[x]})for(int a:*list) {
+  const auto & e=Links[a];const int u=reversed?e.endnode:e.startnode,v=reversed?e.startnode:e.endnode;
+  if(result.distance[u]!=inf && result.distance[u]+e.cost<result.distance[v])return false;
  }
  std::vector<unsigned char> seen(numNodes,0);path.clear();
  for(int v=target;v!=root;) {
@@ -158,31 +177,19 @@ bool SPT::try_repair()
  if(!warm_state || warm_state->nodes!=numNodes || warm_state->source!=s ||
     warm_state->sink!=t || (!arc_ids.empty() && arc_ids.size()!=Links.size())) return false;
  const auto & state=*warm_state;
- // Most inner solves change lambda and hence every cost. Reject that case
- // before allocating/traversing either subtree.
- if(state.arc_ids.size()!=state.links.size()) return false;
- std::unordered_map<int,int> previous;
- for(std::size_t a=0;a<state.arc_ids.size();++a) previous.emplace(state.arc_ids[a],int(a));
- for(int a=0;a<numLinks;++a) {
-  const auto it=previous.find(arc_ids.empty()?a:arc_ids[a]);
-  if(it==previous.end()) return false;
-  const auto & e=state.links[it->second];
-  if(e.startnode!=Links[a].startnode || e.endnode!=Links[a].endnode || e.cost!=Links[a].cost) return false;
- }
+ if(!prepare_repair_mapping())return false;
  // Count affected tree vertices cheaply; repair the smaller orientation.
  auto count=[&](const TreeState & tree,bool reverse) {
   if(!tree.exact || tree.predecessor.size()!=std::size_t(numNodes) ||
      tree.distance.size()!=std::size_t(numNodes) || state.arc_ids.size()!=state.links.size())
    return std::size_t(-1);
-  std::unordered_map<int,int> present;
-  for(int a=0;a<numLinks;++a) present[arc_ids.empty()?a:arc_ids[a]]=a;
-  std::vector<std::vector<int>> children(numNodes);
+  if(tree.children.size()!=std::size_t(numNodes))return std::size_t(-1);
+  const auto & children=tree.children;
   std::vector<unsigned char> bad(numNodes,0);std::queue<int> q;
   for(int v=0;v<numNodes;++v) {
    const int a=tree.predecessor[v];if(a<0) continue;
    if(a>=int(state.links.size())) return std::size_t(-1);
-   const auto & e=state.links[a];children[reverse?e.endnode:e.startnode].push_back(v);
-   if(!present.count(state.arc_ids[a])) {bad[v]=1;q.push(v);}
+   if(current_of_old[a]<0) {bad[v]=1;q.push(v);}
   }
   while(!q.empty()) {const int u=q.front();q.pop();for(int v:children[u])
    if(!bad[v]) {bad[v]=1;q.push(v);}}
@@ -228,7 +235,17 @@ std::shared_ptr<const SPT::State> SPT::getState(bool backward)
   ++reopt_stats.tree_builds;
   if(cold.stat==OK) backward_tree={std::move(cold.DualSol),std::move(cold.predecessor_arc),true};
  }
- state->backward=backward_tree;return state;
+ state->backward=backward_tree;
+ for(bool reverse:{false,true}) {
+  auto & tree=reverse?state->backward:state->forward;
+  if(!tree.exact)continue;
+  tree.children.assign(numNodes,{});
+  for(int v=0;v<numNodes;++v)if(tree.predecessor[v]>=0) {
+   const auto & e=Links[tree.predecessor[v]];
+   tree.children[reverse?e.endnode:e.startnode].push_back(v);
+  }
+ }
+ return state;
 }
 
 double SPT::getDistance() const
@@ -248,6 +265,7 @@ bool SPT::try_cutoff()
  }
  if(vertex!=t || seen[t] || !std::isfinite(upper)) return false;
  for(const auto & e:Links) if(e.cost<0) return false;
+ if(bidirectional)return try_bidirectional();
  const double inf=Inf<double>();std::vector<double> h(numNodes,0);
  // Old backward distances can bound new costs after a multiplier change
  // only when the graph gained no arcs. Scaling by the minimum cost ratio
@@ -375,4 +393,72 @@ std::vector<int> SPT::detour_path()
   if(simple && u==t && !seen[t]) {++reopt_stats.detours;return path;}
  }
  return {};
+}
+
+// Two simultaneous Dijkstra frontiers on nonnegative CURRENT costs. Old
+// labels are not treated as exact after a multiplier change. General signed
+// costs continue through the existing certified label-correcting fallback.
+bool SPT::try_bidirectional()
+{
+ using Real=long double;const Real inf=std::numeric_limits<Real>::infinity();
+ using Item=std::pair<Real,int>;
+ std::priority_queue<Item,std::vector<Item>,std::greater<Item>> forward,backward;
+ std::vector<Real> ds(numNodes,inf),dt(numNodes,inf);
+ std::vector<int> pred(numNodes,-1),next(numNodes,-1);
+ std::vector<unsigned char> fs(numNodes,0),bs(numNodes,0);
+ ds[s]=0;dt[t]=0;forward.emplace(0,s);backward.emplace(0,t);
+ Real upper=0;for(int a:cutoff_path)upper+=Links[a].cost;
+ int meeting=-1;
+ auto trim=[](auto & heap,const auto & distance,const auto & settled) {
+  while(!heap.empty() && (heap.top().first!=distance[heap.top().second] || settled[heap.top().second]))heap.pop();
+ };
+ auto update=[&](int v) {
+  if(ds[v]+dt[v]<upper) {upper=ds[v]+dt[v];meeting=v;}
+ };
+ bool alternate=false;
+ while(true) {
+  checkDeadline();trim(forward,ds,fs);trim(backward,dt,bs);
+  if(forward.empty() || backward.empty())break;
+  const Real lower=forward.top().first+backward.top().first;
+  const Real reserve=64*std::numeric_limits<double>::epsilon()*(numNodes+numLinks+1)*std::max(Real(1),std::abs(upper));
+  if(lower-reserve>=upper)break;
+  const bool reverse=forward.top().first==backward.top().first?(alternate=!alternate):backward.top().first<forward.top().first;
+  auto & heap=reverse?backward:forward;auto & distance=reverse?dt:ds;
+  auto & settled=reverse?bs:fs;
+  const auto [value,u]=heap.top();heap.pop();settled[u]=1;update(u);
+  for(int a:(reverse?adjIn[u]:adjOut[u])) {
+   const auto & e=Links[a];const int v=reverse?e.startnode:e.endnode;
+   const Real cost=value+e.cost;
+   if(!settled[v] && cost<distance[v]) {
+    distance[v]=cost;(reverse?next:pred)[v]=a;heap.emplace(cost,v);update(v);
+   }
+  }
+ }
+ std::vector<int> path=cutoff_path;
+ if(meeting>=0) {
+  std::vector<int> walk;int vertex=meeting;
+  for(int k=0;vertex!=s && k<numNodes;++k) {
+   const int a=pred[vertex];if(a<0)return false;walk.push_back(a);vertex=Links[a].startnode;
+  }
+  if(vertex!=s)return false;std::reverse(walk.begin(),walk.end());vertex=meeting;
+  for(int k=0;vertex!=t && k<numNodes;++k) {
+   const int a=next[vertex];if(a<0)return false;walk.push_back(a);vertex=Links[a].endnode;
+  }
+  if(vertex!=t)return false;
+  // Prefix and suffix may share vertices on zero-cost ties. Erase cycles;
+  // nonnegative costs ensure this preserves the upper-bound certificate.
+  path.clear();std::vector<int> position(numNodes,-1),vertices{s};position[s]=0;
+  for(int a:walk) {
+   if(Links[a].startnode!=vertices.back())return false;
+   const int v=Links[a].endnode;
+   if(position[v]>=0) {
+    const auto keep=std::size_t(position[v]);
+    while(vertices.size()>keep+1) {position[vertices.back()]=-1;vertices.pop_back();}
+    path.resize(keep);
+   } else {path.push_back(a);position[v]=int(vertices.size());vertices.push_back(v);}
+  }
+  if(vertices.back()!=t)return false;
+ }
+ Sol=std::move(path);nhops=int(Sol.size());stat=OK;forward_exact=false;
+ ++reopt_stats.cutoffs;++reopt_stats.bidirectional_searches;return true;
 }

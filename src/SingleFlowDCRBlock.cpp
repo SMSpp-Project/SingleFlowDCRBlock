@@ -36,6 +36,8 @@
 #include "DCR_SPT.h"
 
 #include <iomanip>
+#include <numeric>
+#include <unordered_map>
 
 /*--------------------------------------------------------------------------*/
 /*--------------------------------- MACROS ---------------------------------*/
@@ -80,6 +82,29 @@ static constexpr unsigned char PCuts = 1;
 
 // the "SOCP" (rotated cones) formulation of the burst-delay terms
 static constexpr unsigned char SOCP = 2;
+
+// Objective positions can change when a Lagrangian solver adds routing
+// terms. Map physical rate costs by Variable identity in both directions.
+static void set_rate_costs( LinearFunction * function ,
+                            std::vector< ColVariable > & rates ,
+                            std::vector< double > values ,
+                            Block::Subset arcs , ModParam issueMod )
+{
+ for( std::size_t k = 0 ; k < arcs.size() ; ++k ) {
+  const auto arc = arcs[ k ];
+  auto pos = arc;
+  if( pos >= function->get_num_active_var() ||
+      function->get_active_var( pos ) != & rates[ arc ] )
+   pos = function->is_active( & rates[ arc ] );
+  if( pos >= function->get_num_active_var() ) {
+   pos = function->get_num_active_var();
+   function->add_variable( & rates[ arc ] , values[ k ] , issueMod );
+   }
+  arcs[ k ] = pos;
+  }
+ function->modify_coefficients( std::move( values ) , std::move( arcs ) ,
+                                false , issueMod );
+}
 
 /*--------------------------------------------------------------------------*/
 /*-------------------------------- FUNCTIONS -------------------------------*/
@@ -1066,14 +1091,19 @@ void SingleFlowDCRBlock::generate_abstract_constraints( Configuration * stcc )
  add_static_constraint( Indicator_cnst_r2 );
 
  // generate the bound constraints- - - - - - - - - - - - - - - - - - - - - -
- // NOTE: unlike MCFBlock, the LB0Constraint UB[] are *not* actually
- // constructed here (the capacity link between x[] and r[] being already
- // enforced by Indicator_cnst_r1 above); the HasBnd bit is nonetheless set
- // for consistency with the rest of the "abstract representation" logic
+ // These bounds are implied by r <= U*x and 0 <= x <= 1. Exposing them
+ // as OneVarConstraint also lets BoxSolver bound the original objective:
+ // LDRS can then certify infeasibility when its dual exceeds that bound.
 
  if( AR & HasBnd ) // bound constraints there already
   return;          // nothing to do
 
+ UB.resize( get_NArcs() );
+ for( Index a = 0 ; a < get_NArcs() ; ++a ) {
+  UB[ a ].set_variable( &r[ a ] , eNoMod );
+  UB[ a ].set_rhs( get_U( a ) , eNoMod );
+ }
+ add_static_constraint( UB , "rate_bounds" );
  AR |= HasBnd;
 
 #if CHECK_DS
@@ -1292,11 +1322,11 @@ bool SingleFlowDCRBlock::bound_feasible( c_double feps , bool useabstract )
 {
  if( useabstract && ( AR & HasVar ) )
   // do it using the abstract representation, if possible - - - - - - - - - -
-  // the bounds of x, r and theta are those of the ColVariable themselves,
-  // the UB Constraint not being constructed [see UB]
+  // Check variable domains and the explicit reserved-rate capacity bounds.
   return( ColVariable::is_feasible( x , feps ) &&
            ColVariable::is_feasible( r , feps ) &&
-           ColVariable::is_feasible( theta , feps ) );
+           ColVariable::is_feasible( theta , feps ) &&
+           ( !( AR & HasBnd ) || RowConstraint::is_feasible( UB , feps ) ) );
 
  // do it using the physical representation - - - - - - - - - - - - - - - - -
 
@@ -2170,6 +2200,7 @@ void SingleFlowDCRBlock::update_abstract_capacity(Index arc,double capacity,
  if(!std::isfinite(capacity) || capacity<=0)
   throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
  const auto mp=un_ModBlock(issueMod);
+ UB[arc].set_rhs(capacity,mp);
  get_lfc(&Indicator_cnst_r1[arc])->modify_coefficient(0,-capacity,mp);
  const double delay=MTU/capacity+(LinkDelays.empty()?0:LinkDelays[arc])+
                     (NodeDelays.empty()?0:NodeDelays[SN[arc]-1]);
@@ -2405,8 +2436,10 @@ void SingleFlowDCRBlock::chg_costs( MF_dbl_sp NCost , Range rng ,
    else                       // arc is there
     *( NCit++ ) = C[ i ] = *NCost_it;
 
-  get_lfo()->modify_coefficients( std::move( NC ) , rng ,
-                                  un_ModBlock( issueAMod ) );
+  Subset arcs( NC.size() );
+  std::iota( arcs.begin() , arcs.end() , rng.first );
+  set_rate_costs( get_lfo() , r , std::move( NC ) , std::move( arcs ) ,
+                  un_ModBlock( issueAMod ) );
   }
  else
   // only change the physical representation- - - - - - - - - - - - - - - - -
@@ -2438,6 +2471,10 @@ void SingleFlowDCRBlock::chg_costs( MF_dbl_sp NCost , Subset && nms ,
  if( NCost.size() < nms.size() )
   throw( std::invalid_argument( "SingleFlowDCRBlock::chg_costs: the span is "
                                 "shorter than the Subset" ) );
+
+ if( std::any_of( nms.begin() , nms.end() ,
+                  [ this ]( Index a ) { return( a >= C.size() ); } ) )
+  throw( std::invalid_argument( "SingleFlowDCRBlock::chg_costs: invalid arc" ) );
 
  auto NCost_it = NCost.begin();
 
@@ -2493,8 +2530,8 @@ void SingleFlowDCRBlock::chg_costs( MF_dbl_sp NCost , Subset && nms ,
 
   // note that modify_coefficients owns both vectors, so two copies have
   // to be made
-  get_lfo()->modify_coefficients( std::move( NC ) , Subset( nms ) , true ,
-                                  un_ModBlock( issueAMod ) );
+  set_rate_costs( get_lfo() , r , std::move( NC ) , Subset( nms ) ,
+                  un_ModBlock( issueAMod ) );
   }
  else
   // only change the physical representation- - - - - - - - - - - - - - - - -
@@ -2536,7 +2573,8 @@ void SingleFlowDCRBlock::chg_cost( double NCost , Index arc ,
    // in the meantime, if so instructed also issue abstract Modification
    C[ arc ] = NCost;
 
-   get_lfo()->modify_coefficient( arc , NCost , un_ModBlock( issueAMod ) );
+   set_rate_costs( get_lfo() , r , Vec_double{ NCost } , Subset{ arc } ,
+                   un_ModBlock( issueAMod ) );
    }
   else
    // only change the physical representation- - - - - - - - - - - - - - - - -
@@ -2603,7 +2641,7 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Range rng ,
  if( rng.second <= rng.first ) // nothing left to change
   return;                      // cowardly (and silently) return
 
- f_cond_lower = dNAN; // reset conditional bounds
+ f_cond_lower = f_cond_upper = dNAN; // reset conditional bounds
 
  if( not_dry_run( issueAMod ) && ( AR & HasFlw ) ) {
   // change abstract and physical representation together - - - - - - - - - -
@@ -2613,13 +2651,12 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Range rng ,
    throw( std::logic_error(
     "bound constraints not defined, cannot change capacity" ) );
 
-  not_ModBlock( issueAMod );
-  auto ampar = open_if_needed( issueAMod , rng.second - rng.first );
-
   for(auto it=NCap_it;it!=NCap_it+(rng.second-rng.first);++it)
    if(!std::isfinite(*it) || *it<=0)
     throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
 
+  not_ModBlock( issueAMod );
+  auto ampar = open_if_needed( issueAMod , rng.second - rng.first );
   Index i = rng.first;
 
   // static part
@@ -2688,6 +2725,7 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Subset && nms ,
     }
    }
   nms.resize( std::distance( nms.begin() , nmsit ) );
+  NC.resize( nms.size() );
   }
  else {
   using TP = std::pair< Index , double >;
@@ -2713,7 +2751,7 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Subset && nms ,
  if( nms.empty() ) // nothing left to change
   return;          // cowardly (and silently) return
 
- f_cond_lower = dNAN; // reset conditional bounds
+ f_cond_lower = f_cond_upper = dNAN; // reset conditional bounds
 
  if( not_dry_run( issueAMod ) && ( AR & HasFlw ) ) {
   // change abstract and physical representation together - - - - - - - - - -
@@ -2723,13 +2761,12 @@ void SingleFlowDCRBlock::chg_ucaps( MF_dbl_sp NCap , Subset && nms ,
    throw( std::logic_error(
     "bound constraints not defined, cannot change capacity" ) );
 
-  not_ModBlock( issueAMod );
-  auto ampar = open_if_needed( issueAMod , nms.size() );
-
   for(double value:NC)
    if(!std::isfinite(value) || value<=0)
     throw std::invalid_argument("abstract DCR formulation needs finite positive capacities");
 
+  not_ModBlock( issueAMod );
+  auto ampar = open_if_needed( issueAMod , nms.size() );
   // static part
   auto nit = nms.begin();
   auto NCit = NC.begin();
@@ -2784,7 +2821,7 @@ void SingleFlowDCRBlock::chg_ucap( double NCap , Index arc ,
  if( U[ arc ] == NCap )
   return;
 
- f_cond_lower = dNAN; // reset conditional bounds
+ f_cond_lower = f_cond_upper = dNAN; // reset conditional bounds
 
  if( not_dry_run( issueMod ) )
   U[ arc ] = NCap; // only change the physical representation - - - - - - -
@@ -3375,6 +3412,38 @@ void SingleFlowDCRBlock::guts_of_destructor( void )
 
 void SingleFlowDCRBlock::guts_of_add_Modification( p_Mod mod , ChnlName chnl )
 {
+ // A coefficient index is an index in the Function, not an arc number.
+ // In particular LDRS adds x[] after r[] and may modify a mixed subset.
+ // Only r[] coefficients belong to the physical C vector; routing costs
+ // remain in the abstract Objective and are read by get_x_obj_coeff().
+ auto mirror_costs = [ this , chnl ]( LinearFunction * function ,
+                                     const Subset & positions ) {
+  Subset arcs;
+  Vec_double costs;
+  std::unordered_map< const Variable * , Index > rate_index;
+  bool indexed = false;
+  for( const auto pos : positions ) {
+   if( pos >= function->get_num_active_var() )
+    throw( std::invalid_argument( "invalid Objective coefficient index" ) );
+   const auto var = function->get_active_var( pos );
+   Index arc = pos;
+   if( arc >= r.size() || var != & r[ arc ] ) {
+    if( ! indexed ) {
+     for( Index a = 0 ; a < r.size() ; ++a ) rate_index.emplace( & r[ a ] , a );
+     indexed = true;
+     }
+    const auto it = rate_index.find( var );
+    if( it == rate_index.end() ) continue;
+    arc = it->second;
+    }
+   arcs.push_back( arc );
+   costs.push_back( function->get_coefficient( pos ) );
+   }
+  f_cond_lower = f_cond_upper = dNAN;
+  if( ! arcs.empty() )
+   chg_costs( MF_dbl_sp( costs ) , std::move( arcs ) , false ,
+              make_par( eNoBlck , chnl ) , eDryRun );
+  };
  // process abstract Modification - - - - - - - - - - - - - - - - - - - - - -
  /* This requires to patiently sift through the possible Modification types
   * to find what this Modification exactly is and appropriately mirror the
@@ -3396,9 +3465,8 @@ void SingleFlowDCRBlock::guts_of_add_Modification( p_Mod mod , ChnlName chnl )
   * This assumption drastically simplifies some of the logic here.*/
 
  // C05FunctionModVarsAddd - - - - - - - - - - - - - - - - - - - - - - - - -
- // NOTE: the loop below (meant to recompute/re-issue the coefficients of
- // the newly-added Variable in the Objective) is currently an empty stub
- // ("///!"); handling of this Modification is therefore incomplete.
+ // Solvers may append routing terms without adding physical arcs. Their
+ // coefficients stay in the Objective; cached objective bounds are stale.
  if( const auto tmod = dynamic_cast< C05FunctionModVarsAddd * >( mod ) ) {
   if( ! ( AR & HasObj ) )
    throw(
@@ -3411,14 +3479,7 @@ void SingleFlowDCRBlock::guts_of_add_Modification( p_Mod mod , ChnlName chnl )
    return;
    }
 
-  if( AR & HasObj ) {
-   // add the new coefficient in the objective
-   const auto mp = Observer::make_par( eNoBlck , chnl );
-   LinearFunction::v_coeff_pair p( get_NArcs() );
-   for( Index i = 0 ; i < get_NArcs() ; ++i ) {
-    ///!
-    }
-   }
+  f_cond_lower = f_cond_upper = dNAN;
 
   return;
   }
@@ -3433,25 +3494,12 @@ void SingleFlowDCRBlock::guts_of_add_Modification( p_Mod mod , ChnlName chnl )
   if( static_cast< LinearFunction * const >( c.get_function() ) != lfo )
    throw( std::invalid_argument( "Modification to non-Objective" ) );
 
-  // note: in the following we can assume that the Range in tmod is
-  //       precisely the one we have to use since no Variable can have
-  //       been added or deleted, which saves *a lot* of trouble
-
-  if( tmod->range().second == tmod->range().first + 1 )
-   // changing one cost only
-   chg_cost( lfo->get_coefficient( tmod->range().first ) ,
-             tmod->range().first ,
-             make_par( eNoBlck , chnl ) , eDryRun );
-  else { // changing many costs at once
-   Vec_double NC( tmod->range().second - tmod->range().first );
-   auto NCit = NC.begin();
-   for( Index i = tmod->range().first ; i < tmod->range().second ; ) {
-    *( NCit++ ) = lfo->get_coefficient( i++ );
-    }
-
-   chg_costs( MF_dbl_sp( NC ) , tmod->range() , make_par( eNoBlck , chnl ) ,
-              eDryRun );
-   }
+  if( tmod->range().first > tmod->range().second ||
+      tmod->range().second > lfo->get_num_active_var() )
+   throw( std::invalid_argument( "invalid Objective coefficient range" ) );
+  Subset positions( tmod->range().second - tmod->range().first );
+  std::iota( positions.begin() , positions.end() , tmod->range().first );
+  mirror_costs( lfo , positions );
 
   return;
   }
@@ -3466,18 +3514,7 @@ void SingleFlowDCRBlock::guts_of_add_Modification( p_Mod mod , ChnlName chnl )
   if( static_cast< LinearFunction * const >( c.get_function() ) != lfo )
    throw( std::invalid_argument( "Modification to non-Objective" ) );
 
-  // note: in the following we can assume that the Subset in tmod is
-  //       precisely the one we have to use since no Variable can have
-  //       been added or deleted, which saves *a lot* of trouble
-  // note: chg_costs() owns subset, so a copy has to be made
-
-  Vec_double NC( tmod->subset().size() );
-  auto NCit = NC.begin();
-  for( auto i : tmod->subset() )
-   *( NCit++ ) = lfo->get_coefficient( i++ );
-
-  chg_costs( MF_dbl_sp( NC ) , Subset( tmod->subset() ) , true ,
-             make_par( eNoBlck , chnl ) , eDryRun );
+  mirror_costs( lfo , tmod->subset() );
   return;
   }
 
@@ -3494,6 +3531,10 @@ void SingleFlowDCRBlock::guts_of_add_Modification( p_Mod mod , ChnlName chnl )
 
    chg_ucap( cp->get_rhs() , p2i_ub( cp ) , make_par( eNoBlck , chnl ) ,
              eDryRun );
+   // A direct edit of the redundant bound changes physical capacity too;
+   // keep the routing link, delay coefficient and r_min big-M consistent.
+   update_abstract_capacity( p2i_ub( cp ) , cp->get_rhs() ,
+                             make_par( eNoBlck , chnl ) );
    return;
    }
 
@@ -3704,14 +3745,12 @@ void SingleFlowDCRBlock::CheckAbsVSPhys( void )
 
  // check bound constraints - - - - - - - - - - - - - - - - - - - - - - - - -
  if( AR & HasBnd ) {
-  // static bounds
-  Index a = 0;
-  auto UBi = UB.begin();
-  for( auto xi = x.begin() ; xi != x.end() ; ++a , ++xi , ++UBi ) {
-   if( UBi->is_active( &( *xi ) ) >= UBi->get_num_active_var() )
-    std::cerr << "static arc " << a << " absent in bound constraint"
+  if( UB.size() != get_NArcs() )
+   std::cerr << "UB.size() != NArcs" << std::endl;
+  for( Index a = 0 ; a < std::min( UB.size() , r.size() ) ; ++a )
+   if( UB[a].get_active_var(0) != &r[a] || UB[a].get_rhs() != get_U(a) )
+    std::cerr << "static arc " << a << " has an inconsistent rate bound"
               << std::endl;
-   }
   } // end( if( AR & HasBnd ) )
 
  // check objective - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -3919,7 +3958,7 @@ DCRSolution * DCRSolution::scale( double factor ) const
 
  if( ! v_x.empty() )
   for( SingleFlowDCRBlock::Index i = 0 ; i < v_x.size() ; ++i )
-   sol->v_x[ i ] = v_x[ i ];
+   sol->v_x[ i ] = v_x[ i ] * factor;
 
  if( ! v_r.empty() )
   for( SingleFlowDCRBlock::Index i = 0 ; i < v_r.size() ; ++i )
@@ -3942,7 +3981,7 @@ void DCRSolution::sum( const Solution * solution , double multiplier )
    throw( std::invalid_argument( "incompatible flow size" ) );
 
   for( SingleFlowDCRBlock::Index i = 0 ; i < v_x.size() ; ++i )
-   v_x[ i ] = std::max( v_x[ i ] , DCRS->v_x[ i ] );
+   v_x[ i ] += DCRS->v_x[ i ] * multiplier;
   }
 
  if( ! v_r.empty() ) {

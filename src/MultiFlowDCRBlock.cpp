@@ -366,8 +366,15 @@ bool MultiFlowDCRBlock::is_feasible( bool useabstract , Configuration * fsbc )
  if( ! RowConstraint::is_feasible( MCs , tol , rel_viol ) )
   return( false );
 
- // the commodities: Block::is_feasible() checks every sub-Block
- return( Block::is_feasible( useabstract , fsbc ) );
+ // Block's base implementation does not forward fsbc. In particular a
+ // recovery check must use the same tolerance for capacities and delays,
+ // including when it comes from this Block's BlockConfig.
+ SimpleConfiguration< std::pair< double , int > > child_tol(
+   std::make_pair( tol , int( rel_viol ) ) );
+ for( auto child : get_nested_Blocks() )
+  if( ! child->is_feasible( useabstract , & child_tol ) )
+   return( false );
+ return( true );
 
  } // end( MultiFlowDCRBlock::is_feasible )
 

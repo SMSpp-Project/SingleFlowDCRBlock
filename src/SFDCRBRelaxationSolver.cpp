@@ -66,7 +66,7 @@ double profile_seconds( ProfileClock::time_point start )
 void SFDCRBRelaxationSolver::set_par( idx_type par, int value )
 {
  if( par >= intRefineSplits && par < intLastRABaX ) {
-  if( value < 0 || ((par == intRoutingFallback || par == intInheritBounds || par == intNodeReopt) &&
+  if( value < 0 || (par==intSPTSearch && value>1) || (par == intReoptStrategy && value > 2) || ((par == intRoutingFallback || par == intInheritBounds || par == intNodeReopt) &&
                    value > 1) )
    throw std::invalid_argument("invalid RABaX refinement/fallback parameter");
   if( par == intRefineSplits ) f_refine_splits = value;
@@ -75,6 +75,9 @@ void SFDCRBRelaxationSolver::set_par( idx_type par, int value )
    throw std::invalid_argument("intRoutingFallback=1 was removed: RaBAX branches by two arc closures only");
   if( par == intInitialCuts ) f_initial_cuts = value;
   if( par == intNodeReopt ) f_node_reopt = value != 0;
+  if( par == intReoptStrategy ) f_reopt_strategy = value;
+  if( par == intSPTSearch ) f_spt_search=value;
+  if( par == intDualConfirmations ) f_dual_confirmations=value;
   if( par == intInheritBounds ) {
    f_inherit_bounds = value != 0;
    v_certificate_parents.clear();
@@ -91,6 +94,9 @@ int SFDCRBRelaxationSolver::get_int_par( idx_type par ) const {
  if( par == intInheritBounds ) return f_inherit_bounds;
  if( par == intInitialCuts ) return f_initial_cuts;
  if( par == intNodeReopt ) return f_node_reopt;
+ if( par == intReoptStrategy ) return f_reopt_strategy;
+ if( par == intSPTSearch ) return f_spt_search;
+ if( par == intDualConfirmations ) return f_dual_confirmations;
  return SingleFlowDCRBendersSolver::get_int_par(par);
 }
 int SFDCRBRelaxationSolver::get_dflt_int_par( idx_type par ) const {
@@ -100,6 +106,9 @@ int SFDCRBRelaxationSolver::get_dflt_int_par( idx_type par ) const {
  if( par == intInheritBounds ) return 1;
  if( par == intInitialCuts ) return 0;
  if( par == intNodeReopt ) return 1;
+ if( par == intReoptStrategy ) return 2;
+ if( par == intSPTSearch ) return 1;
+ if( par == intDualConfirmations ) return 0;
  return SingleFlowDCRBendersSolver::get_dflt_int_par(par);
 }
 Solver::idx_type SFDCRBRelaxationSolver::int_par_str2idx(const std::string & name) const {
@@ -110,7 +119,7 @@ Solver::idx_type SFDCRBRelaxationSolver::int_par_str2idx(const std::string & nam
 const std::string & SFDCRBRelaxationSolver::int_par_idx2str(idx_type par) const {
  static const std::string names[] = {"intRefineSplits", "intRefineStall",
                                     "intRoutingFallback", "intInheritBounds",
-                                    "intInitialCuts", "intNodeReopt"};
+                                    "intInitialCuts", "intNodeReopt", "intReoptStrategy", "intSPTSearch", "intDualConfirmations"};
  if( par >= intRefineSplits && par < intLastRABaX ) return names[par-intRefineSplits];
  return SingleFlowDCRBendersSolver::int_par_idx2str(par);
 }
@@ -127,7 +136,7 @@ void SFDCRBRelaxationSolver::set_Block( Block * block )
  f_certificate_model_revision = f_model_revision.load(std::memory_order_relaxed);
  f_partition_revision = std::numeric_limits<std::size_t>::max();
  f_inherited_intervals = 0;
- f_saved_primal.reset();
+ f_saved_primal.reset();f_path_rates.clear();
  f_saved_lagrangian.reset();f_saved_interval.reset();
  f_instance_fresh = false;
  clear_implications();
@@ -208,6 +217,10 @@ void SFDCRBRelaxationSolver::load_BenBound()
  }
  SingleFlowDCRBendersSolver::load_BenBound();
  setNodeReoptimization(f_node_reopt);
+ setDualConfirmations(f_dual_confirmations);
+ f_interval_solver.setDualConfirmations(f_dual_confirmations);
+ setBidirectional(f_node_reopt && f_reopt_strategy==2 && f_spt_search);
+ f_interval_solver.setBidirectional(f_node_reopt && f_reopt_strategy==2 && f_spt_search);
  f_interval_solver.setReoptimization(f_node_reopt);
  if(f_node_reopt) {
   setLagrangianMemory(f_saved_lagrangian);
@@ -289,6 +302,10 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
  } restore_warm{ *this , get_int_par( intWarmLambda ) != 0 };
  BenBound::setWarmLambda( false );
  setNodeReoptimization(f_node_reopt);
+ setDualConfirmations(f_dual_confirmations);
+ f_interval_solver.setDualConfirmations(f_dual_confirmations);
+ setBidirectional(f_node_reopt && f_reopt_strategy==2 && f_spt_search);
+ f_interval_solver.setBidirectional(f_node_reopt && f_reopt_strategy==2 && f_spt_search);
  f_interval_solver.setReoptimization(f_node_reopt);
 
  const auto lag_before=getLagrangianStats(),interval_before=f_interval_solver.getRestartStats();
@@ -380,7 +397,15 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
     << " warm_lambda=0 refine_enabled=1"
     << " inherit_bounds=" << f_inherit_bounds
     << " node_reopt=" << f_node_reopt
-    << " unified_master=" << f_node_reopt
+    << " dual_confirmation_limit=" << f_dual_confirmations
+    << " dual_confirmations=" << getLagrangianStats().dual_confirmations+f_interval_solver.getRestartStats().dual_confirmations-lag_before.dual_confirmations-interval_before.dual_confirmations
+    << " bidirectional_searches=" << getLagrangianStats().bidirectional_searches+f_interval_solver.getRestartStats().bidirectional_searches-lag_before.bidirectional_searches-interval_before.bidirectional_searches
+    << " spt_search=" << f_spt_search
+    << " reopt_strategy=" << f_reopt_strategy
+    << " unified_master=" << (f_node_reopt && f_reopt_strategy!=0)
+    << " rate_cache_hits=" << f_profile.rate_cache_hits
+    << " rate_cache_misses=" << f_profile.rate_cache_misses
+    << " master_heap_updates=" << f_profile.heap_updates
     << " master_steps=" << f_profile.master_steps
     << " master_reused_samples=" << f_profile.reused_samples
     << " retained_fathomed=" << f_profile.retained_fathomed
@@ -442,7 +467,7 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
     << " LB=" << ( ( status == kStopTime || f_terminal || results_available || ! v_bound_intervals.empty() ) ? get_lb() :
        ( status == kInfeasible ? SMSpp_di_unipi_it::Inf< OFValue >() : lb_before ) )
     << " UB=" << ub_before << " cutoff=" << f_UpCutOff
-    << " master_rmin=" << ( f_node_reopt ? f_zstar : (results_available ? branch_result().rmin : 0) )
+    << " master_rmin=" << ( f_node_reopt && f_reopt_strategy!=0 ? f_zstar : (results_available ? branch_result().rmin : 0) )
     << " sample_rmin=" << (results_available ? branch_result().rmin : 0)
     << " paths_available=" << ( results_available && branch_result().available )
     << " paths_equal=" << ( results_available && branch_result().available &&
@@ -564,7 +589,7 @@ int SFDCRBRelaxationSolver::compute( bool changedvars )
   if(ub_before-get_lb()<=tol) return finish(kOK,"inherited_gap_closed");
  }
 
- if(f_node_reopt) {
+ if(f_node_reopt && f_reopt_strategy!=0) {
   cut_work_started=true;
   const auto master_start=f_log?ProfileClock::now():ProfileClock::time_point{};
   const auto result=run_certified_master(cut_ceiling,active_cut_budget,cut_rounds);
@@ -1186,6 +1211,16 @@ bool SFDCRBRelaxationSolver::has_usable_path_pair()
         path_is_valid(v_branch_plus) && path_is_valid(v_branch_minus);
 }
 
+// Testing a cached witness must not destroy an already usable pair.
+bool SFDCRBRelaxationSolver::select_branch_pair(const BenBound::BranchPaths & sample)
+{
+ if(!sample.available)return false;
+ auto plus=std::move(v_branch_plus),minus=std::move(v_branch_minus);
+ v_branch_plus=sample.plus;v_branch_minus=sample.minus;
+ if(has_usable_path_pair())return true;
+ v_branch_plus=std::move(plus);v_branch_minus=std::move(minus);return false;
+}
+
 // A fixed simple path leaves a convex rate problem:
 // min sum C_i r_i + p_i, sum MTU/r_i + burst/t <= available delay,
 // rho <= t <= min U_i, t <= r_i <= U_i. The scalar delay multiplier
@@ -1194,6 +1229,7 @@ bool SFDCRBRelaxationSolver::has_usable_path_pair()
 // dual value is a lower bound, never the value of an approximate minimizer.
 int SFDCRBRelaxationSolver::solve_fixed_routing(const std::vector<bool> & routing)
 {
+ checkDeadline();
  auto blk=static_cast<SingleFlowDCRBlock *>(f_Block);
  const double inf=SMSpp_di_unipi_it::Inf<double>();
  f_terminal=true;
@@ -1213,6 +1249,22 @@ int SFDCRBRelaxationSolver::solve_fixed_routing(const std::vector<bool> & routin
  }
  if(!blk->flow_feasible(0,f_terminal_x) || !routing_is_path(f_terminal_x)) {
   f_infeasible=true; return kInfeasible;
+ }
+ const auto revision=f_model_revision.load(std::memory_order_relaxed);
+ if(f_node_reopt && f_reopt_strategy==2) {
+  for(const auto & memory:f_path_rates)if(memory.revision==revision && memory.arcs==used) {
+   const double tol=std::max(f_AbsAcc,f_RelAcc*std::max(1.0,std::abs(memory.cost)));
+   bool valid=memory.cost-memory.bound<=tol && memory.rates.size()==v_links.size();
+   if(valid)for(auto a:used)if(memory.rates[a]>v_links[a].capacity || arc_closed(a)) {valid=false;break;}
+   if(valid && blk->bound_feasible(1e-8,f_terminal_x,memory.rates) &&
+      blk->link_feasible(1e-8,f_terminal_x,memory.rates) &&
+      blk->delay_feasible(1e-8,f_terminal_x,memory.rates)) {
+    f_terminal_r=memory.rates;f_terminal_cost=memory.cost;
+    f_cert=std::max(f_cert,memory.bound);++f_profile.rate_cache_hits;
+    invalidate_solution_cache();return kOK;
+   }
+  }
+  ++f_profile.rate_cache_misses;
  }
  const double available=f_flow.deadline-overhead;
  const double L=std::max({f_flow.rate,burst/f_flow.deadline,
@@ -1289,6 +1341,11 @@ int SFDCRBRelaxationSolver::solve_fixed_routing(const std::vector<bool> & routin
  invalidate_solution_cache();
  const double tol=std::max(f_AbsAcc,f_RelAcc*std::max(1.0,std::abs(f_terminal_cost)));
  if(std::isfinite(f_terminal_cost) && f_cert>f_terminal_cost+tol) return kError;
+ if(f_node_reopt && f_reopt_strategy==2 && std::isfinite(f_terminal_cost) &&
+    f_terminal_cost-f_cert<=tol && revision==f_model_revision.load(std::memory_order_relaxed)) {
+  if(f_path_rates.size()>=64)f_path_rates.erase(f_path_rates.begin());
+  f_path_rates.push_back({used,f_terminal_r,f_terminal_cost,f_cert,revision});
+ }
  return std::isfinite(f_terminal_cost) && f_terminal_cost-f_cert<=tol ? kOK : kLowPrecision;
 }
 
@@ -1363,7 +1420,9 @@ SFDCRBRelaxationSolver::certify_interval(double a,double b,
   if(cut) {
    interval.cuts=DCRAffineMaster::append(interval.cuts,*cut);
    ++f_profile.affine_cuts;
-   count_certified_cut();
+   // The legacy outer search owns its Benders counter; independent
+   // affine certificates must not consume its continuation budget.
+   if(f_reopt_strategy!=0)count_certified_cut();
   }
  }
  if(f_node_reopt)interval.lb=std::max(interval.lb,DCRAffineMaster::minimum(interval.cuts,a,b,&interval.arg));
