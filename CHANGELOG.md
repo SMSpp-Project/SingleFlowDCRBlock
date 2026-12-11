@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- the certified master compares the bounds of its leaves with the infinity of
+  SMS++, not with the largest finite value of `BenBound`, so that a master
+  whose leaves are all empty returns `kInfeasible` instead of `kOK` with a
+  lower bound of +Inf
 - preserve fractional routing when scaling and combining `DCRSolution` objects
 - map objective coefficient updates by variable identity, including mixed or
   reordered rate/routing objectives

@@ -81,7 +81,7 @@ SFDCRBRelaxationSolver::MasterResult SFDCRBRelaxationSolver::run_certified_maste
    double & bound;bool & infeasible;double old;bool old_infeasible;
    ~RestoreBound(){bound=old;infeasible=old_infeasible;}
   } restore{f_cert,f_infeasible,f_cert,f_infeasible};
-  f_cert=-Inf<double>();f_infeasible=false;
+  f_cert=-SMSpp_di_unipi_it::Inf<double>();f_infeasible=false;
   auto retain_best=[&]() {
    if(!std::isfinite(f_terminal_cost))f_terminal=false;
    if(had && std::isfinite(cost) && (!f_terminal || cost<f_terminal_cost)) {
@@ -150,6 +150,11 @@ SFDCRBRelaxationSolver::MasterResult SFDCRBRelaxationSolver::run_certified_maste
    status=kLowPrecision;reason="model_changed_during_master";
    f_infeasible=false;f_instance_fresh=false;
   }
+  // A probe cut can certify every leaf after the last check of the loop.
+  if((status==kOK || status==kStopIter) && !Q.empty() &&
+     Q.front().lb==SMSpp_di_unipi_it::Inf<double>()) {
+   status=kInfeasible;reason="master_infeasible";f_infeasible=true;
+  }
   if(adaptive && best_dual)for(auto & piece:Q)
    if(piece.a<=best_dual->rmin && best_dual->rmin<=piece.b) {piece.sample=best_dual;break;}
   if(adaptive)for(auto & piece:Q)if(piece.lb>=target() && std::isfinite(target())) {
@@ -194,13 +199,13 @@ SFDCRBRelaxationSolver::MasterResult SFDCRBRelaxationSolver::run_certified_maste
    return done(kError,"contradictory_bounds");
   if(!adaptive || cutoff!=flagged_target)for(auto & piece:Q) {
    if(piece.fathomed && piece.lb<cutoff) {piece.fathomed=false;++f_profile.reactivated;}
-   if(piece.lb>=cutoff && (std::isfinite(cutoff) || piece.lb==Inf<double>())) {
+   if(piece.lb>=cutoff && (std::isfinite(cutoff) || piece.lb==SMSpp_di_unipi_it::Inf<double>())) {
     piece.fathomed=true;piece.fathomed_cutoff=cutoff;
    }
   }
   flagged_target=cutoff;
   if(Q.front().lb>=cutoff && std::isfinite(cutoff))Q.front().fathomed=true;
-  if(Q.front().lb==Inf<double>()) {f_infeasible=true;return done(kInfeasible,"master_infeasible");}
+  if(Q.front().lb==SMSpp_di_unipi_it::Inf<double>()) {f_infeasible=true;return done(kInfeasible,"master_infeasible");}
   if(std::isfinite(f_UpCutOff) && f_cert>=f_UpCutOff)return done(kCutOff,"master_cutoff");
   if(std::isfinite(cutoff) && f_cert>=cutoff)return done(kOK,"master_gap_closed");
   auto & piece=Q.front();
@@ -274,7 +279,7 @@ SFDCRBRelaxationSolver::MasterResult SFDCRBRelaxationSolver::run_certified_maste
   if(!(mid>top.a && mid<top.b))break;
   auto left=certify_interval(top.a,mid,top.cuts,BenBound::getNumGeneratedCuts()<budget);
   auto right=certify_interval(mid,top.b,top.cuts,BenBound::getNumGeneratedCuts()<budget);
-  if(left.lb==-Inf<double>() || right.lb==-Inf<double>() || std::isnan(left.lb) || std::isnan(right.lb))break;
+  if(left.lb==-SMSpp_di_unipi_it::Inf<double>() || right.lb==-SMSpp_di_unipi_it::Inf<double>() || std::isnan(left.lb) || std::isnan(right.lb))break;
   left.lb=std::max(left.lb,top.lb);right.lb=std::max(right.lb,top.lb);
   if(top.sample) {
    const double z=top.sample->rmin;
