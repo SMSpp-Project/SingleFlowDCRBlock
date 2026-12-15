@@ -101,6 +101,7 @@ smspp_keep_module(${modName})
 target_sources(${modName} PRIVATE
         src/BenBound.cpp
         src/DCRLagrangianSolver.cpp
+        src/DCRPolishSolver.cpp
         src/DCRReoptimization.cpp
         src/DCR_SPT.cpp
         src/MultiFlowDCRBlock.cpp

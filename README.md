@@ -43,7 +43,15 @@ The module provides:
 - `SFDCRBRelaxationSolver`, the :RelaxationSolver that solves the nodes of
   an enumeration tree (as that of `BranchAndXSolver`) on a
   `SingleFlowDCRBlock` by means of `SingleFlowDCRBendersSolver`, branching
-  on the arcs by `SingleFlowDCRBlockChange`.
+  on the arcs by `SingleFlowDCRBlockChange`;
+
+- `DCRPolishSolver`, a :Solver for `MultiFlowDCRBlock` that repairs the
+  point the Block holds into a strictly feasible solution on the same
+  paths, by `DCRPrimal::polish()` and with no optimization: the rates out of
+  the paths are set to 0, those on them are lowered where a capacity is
+  exceeded and raised towards a deadline that is missed; it is the primal
+  recovery of a Lagrangian heuristic (`strRecoveryBSC` of
+  `PrimalProximalHeur`) whose convexified solution has the right paths.
 
 The three "supporting" classes `DCR` (the abstract interface of a DCR
 solver), `DCR_SPT` (two Shortest-Path-Tree heuristics for the single-flow,

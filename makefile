@@ -34,7 +34,8 @@ SFDCRBkOBJ = $(SFDCRBkSDR)/obj/SingleFlowDCRBlock.o \
 	$(SFDCRBkSDR)/obj/DCRLagrangianSolver.o \
 	$(SFDCRBkSDR)/obj/DCR_SPT.o \
 	$(SFDCRBkSDR)/obj/SPT.o \
-	$(SFDCRBkSDR)/obj/SFDCRBRelaxationSolver.o
+	$(SFDCRBkSDR)/obj/SFDCRBRelaxationSolver.o \
+	$(SFDCRBkSDR)/obj/DCRPolishSolver.o
 
 SFDCRBkINC = -I$(SFDCRBkSDR)/include
 
@@ -47,7 +48,9 @@ SFDCRBkH   = $(SFDCRBkSDR)/include/DCRDeadline.h \
 	$(SFDCRBkSDR)/include/DCR_SPT.h \
 	$(SFDCRBkSDR)/include/DCR.h \
 	$(SFDCRBkSDR)/include/SPT.h \
-	$(SFDCRBkSDR)/include/SFDCRBRelaxationSolver.h
+	$(SFDCRBkSDR)/include/SFDCRBRelaxationSolver.h \
+	$(SFDCRBkSDR)/include/DCRPrimal.h \
+	$(SFDCRBkSDR)/include/DCRPolishSolver.h
 
 # the C++20 module smspp.singleflowdcrblock - - - - - - - - - - - - - - - - -
 # [see makefile-mod of SMS++]
@@ -103,6 +106,11 @@ $(SFDCRBkSDR)/obj/SPT.o: \
 $(SFDCRBkSDR)/obj/SFDCRBRelaxationSolver.o: \
 	$(SFDCRBkSDR)/src/SFDCRBRelaxationSolver.cpp $(SFDCRBkH)
 	$(CC) -c $(SFDCRBkSDR)/src/SFDCRBRelaxationSolver.cpp -o $@ \
+	$(SFDCRBkINC) $(SMS++INC) $(SW)
+
+$(SFDCRBkSDR)/obj/DCRPolishSolver.o: \
+	$(SFDCRBkSDR)/src/DCRPolishSolver.cpp $(SFDCRBkH)
+	$(CC) -c $(SFDCRBkSDR)/src/DCRPolishSolver.cpp -o $@ \
 	$(SFDCRBkINC) $(SMS++INC) $(SW)
 
 ########################## End of makefile ###################################

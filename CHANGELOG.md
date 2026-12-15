@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `DCRPolishSolver`, a :Solver for `MultiFlowDCRBlock` that repairs the
+  point the Block holds into a strictly feasible solution on the same paths,
+  with no optimization, as the primal recovery of `PrimalProximalHeur`
+  (`strRecoveryBSC`), and `DCRPrimal.h`, the exact check, cost and
+  fixed-path polishing of a point, moved there from the testers of
+  `tests/SingleFlowDCRBlock`, which include it
+
 - `tools/makefile`, which builds the converter `dcr2nc4` with `makefile-c`
 - regression tests for solution combinations, objective coefficient mapping,
   rate-bound updates and adaptive reoptimization
