@@ -111,7 +111,13 @@ namespace SMSpp_di_unipi_it
  * the "delay part" requires the end-to-end delay incurred by the flow along
  * the selected arcs, as computed by a specific network-calculus formula
  * (currently the Strictly-Rate-Proportional one, see DCR::DCRDelay), not to
- * exceed a given deadline.
+ * exceed a given deadline. This delay-constrained shortest path problem with
+ * rate reservation, and its formulation as a mixed-integer second-order
+ * cone program with the perspective reformulation of the delay terms, are
+ * studied in [A. Frangioni, L. Galli, M.G. Scutella', "Delay-Constrained
+ * Shortest Paths: Approximation Algorithms and Second-Order Cone Models",
+ * Journal of Optimization Theory and Applications 164(3), 1051-1077, 2015,
+ * doi:10.1007/s10957-014-0624-5].
  *
  * For each arc (i, j) of A the following variables are defined:
  *

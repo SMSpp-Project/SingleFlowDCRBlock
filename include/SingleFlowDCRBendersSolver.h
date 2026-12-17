@@ -464,8 +464,9 @@ public:
   * taken into account first (it reloads the data into BenBound, which forgets
   * any cut to start from), and then the cuts are offered to BenBound, which
   * accepts them only if they are valid for the instance it holds, i.e., if it
-  * is the same save for capacities that are not larger [see
-  * BenBound::seedCuts()]. Returns true if they have been accepted. */
+  * is the same save for capacities that are not larger and costs that are
+  * not smaller [see BenBound::seedCuts()]. Returns true if they have been
+  * accepted. */
 
  bool seed_cuts( const BenBound::CutMemory & mem )
  {
@@ -501,12 +502,50 @@ public:
   * its bounds, on the stream of set_log() if one has been given, on
   * std::cout otherwise. It is 0 by default. */
  enum int_par_type_SFDCRB {
-  intReuseCuts = intLastAlgPar ,   ///< 0/1: see set_reuse_cuts() [0]
-  intWarmLambda ,                  ///< 0/1: see BenBound::setWarmLambda() [0]
-  intSkipSame ,                    ///< 0/1: answer from the last result if the
-                                   ///< instance is identical [0]
-  intRminStart                     ///< 0/1: start the search from the last
-                                   ///< r_min [0]
+  intReuseCuts = intLastAlgPar ,   ///< reuse of the cuts [0]
+  /**< If not 0, every compute() starts from the cuts of the dual function
+   * \f$ d( r_{min} ) \f$ of the earlier ones that are valid for the
+   * present data [see set_reuse_cuts() and BenBound::seedCuts()]: those of
+   * the last compute() or, failing that, those of the one with the smallest
+   * costs. A cut \f$ \ell \f$ of an instance with capacities \f$ U' \f$
+   * and costs \f$ C' \f$ is valid for one with the same network and flow and
+   * \f$ U \leq U' \f$, \f$ C \geq C' \f$, since then
+   * \f$ \ell( r_{min} ) \leq d'( r_{min} ) \leq d( r_{min} ) \f$ for all
+   * \f$ r_{min} \f$: fewer arcs and larger costs cannot lower the value of
+   * the Lagrangian subproblem. This is the case across the iterations of a
+   * Lagrangian-type algorithm, whose costs are the original ones plus
+   * nonnegative multipliers. With 0 every compute() builds its cuts anew. */
+  intWarmLambda ,                  ///< warm start of the multiplier [0]
+  /**< If not 0, the search for the multiplier \f$ \lambda \f$ of the
+   * delay constraint in the Lagrangian subproblem at \f$ r_{min} \f$
+   * [see BenBound::setWarmLambda() and DCRLagrangianSolver::setWarmStart()]
+   * starts, instead of at \f$ \lambda = 1 \f$, from the multiplier where the
+   * two critical (path, rates) pairs kept for the \f$ r_{min} \f$ solved
+   * earlier closest to the present one cross, i.e., with \f$ \alpha \f$ the
+   * cost and \f$ \beta \f$ the delay less the deadline of each pair,
+   * re-evaluated with the present data,
+   * \f$ \lambda_0 = ( \alpha_- - \alpha_+ ) / ( \beta_+ - \beta_- ) \f$
+   * (\f$ \beta_+ \geq 0 > \beta_- \f$), or from the multiplier found
+   * there if the two lines do not cross at a positive \f$ \lambda \f$.
+   * Only the first trial of the search changes, and every
+   * \f$ \lambda \geq 0 \f$ gives a valid bound, so that the bounds are those
+   * of 0. The points are kept while the network and the flow stay the
+   * same. */
+  intSkipSame ,                    ///< skip of an identical instance [0]
+  /**< If not 0, the data that a Modification loads into BenBound (network,
+   * capacities, speeds, costs, link and node delays, MTU, flow and the
+   * penalties) are compared with those of the last solved instance, and if
+   * they are identical the next compute() returns kOK with the result of
+   * that solve, without solving again (unless cuts have been offered by
+   * seed_cuts()). With 0 every compute() after a Modification solves. */
+  intRminStart                     ///< start from the last r_min [0]
+  /**< If not 0, the first Lagrangian subproblem of each compute() is
+   * solved at the \f$ r_{min} \f$ optimal for the last one, if it lies
+   * strictly inside the feasible range of \f$ r_{min} \f$, instead of at
+   * the point that the preliminary phase of BenBound proposes [see
+   * BenBound::setRminHint()]; every cut is computed anew, so that only the
+   * point where the search starts changes. With 0 the search starts where
+   * that phase proposes. */
   };
 
  using Solver::set_par;   // restore the hidden overloaded methods

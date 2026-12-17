@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- the Doxygen of `SingleFlowDCRBendersSolver` says what each value of
+  `intReuseCuts`, `intWarmLambda`, `intSkipSame` and `intRminStart` (all 0
+  by default) does, with the condition that keeps a reused cut valid and
+  the starting multiplier of `intWarmLambda` in LaTeX, and that of
+  `SingleFlowDCRBlock` cites the paper of Frangioni, Galli and Scutella'
+  (JOTA 2015) on the model
+
 - the statistics of `SingleFlowDCRBendersSolver`, with the check of the
   partition of `BenBound::setCheckPartition()`, are asked by a positive
   `intLogVerb` and printed on its log, or on `std::cout` if it has none,
