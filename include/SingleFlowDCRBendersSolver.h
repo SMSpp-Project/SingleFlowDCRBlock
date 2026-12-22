@@ -549,6 +549,7 @@ public:
   };
 
  using Solver::set_par;   // restore the hidden overloaded methods
+ using Solver::get_int_par;
 
  void set_par( idx_type par , int value ) override
  {

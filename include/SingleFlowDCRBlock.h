@@ -275,6 +275,8 @@ public:
 /** @name Other initializations
  *  @{ */
 
+ using Block::load;  // restore the hidden overloaded methods
+
  /// loads the DCR instance from memory
  /** Loads the DCR instance from memory. The parameters are what you expect:
   *
