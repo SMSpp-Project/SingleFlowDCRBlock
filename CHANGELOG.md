@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the active lock on the queue of the `Modification` by a scoped lock,
   which is given back however the scope is left, also by an exception
 
+- `SingleFlowDCRBendersSolver::set_Block()` gives the read-lock of the
+  `SingleFlowDCRBlock` back also when loading it throws (by the `BlockLock`
+  of SMS++)
+
 - `SingleFlowDCRBendersSolver` keeps in view the `get_int_par()` by name,
   which the one by index it redefines hid when it is the static type of the
   call; `SingleFlowDCRBlock` keeps in view

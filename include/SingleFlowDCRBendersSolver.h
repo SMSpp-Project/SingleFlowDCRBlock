@@ -173,8 +173,9 @@ public:
     throw( std::invalid_argument( "SingleFlowDCRBendersSolver:set_Block: "
                                   "block must be a SingleFlowDCRBlock" ) );
 
-   bool owned = MCFB->is_owned_by( f_id );
-   if( ( ! owned ) && ( ! MCFB->read_lock() ) )
+   // the read_lock is given back also if loading throws
+   BlockLock lck( MCFB , f_id , true );
+   if( ! lck )
     throw(
      std::logic_error( "cannot acquire read_lock on SingleFlowDCRBlock" ) );
    // load the new SingleFlowDCRBlock into the :BenBound object
@@ -182,8 +183,7 @@ public:
    load_BenBound();
 
    // once done, read_unlock the SingleFlowDCRBlock (if it was read-lock()-ed)
-   if( ! owned )
-    MCFB->read_unlock();
+   lck.unlock();
 
    // TODO: maybe log it
    }
