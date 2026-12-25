@@ -44,6 +44,7 @@
 #include <ctime>
 #include <cstdlib>
 #include <algorithm>
+#include <random>
 
 /*--------------------------------------------------------------------------*/
 /*------------------------------ FUNCTIONS ---------------------------------*/
@@ -2934,11 +2935,13 @@ double BenBound::infeasLeft( double lo , double t ) const
 
 void BenBound::capSort( int sx , int dx ) //Randomized recursive quicksort.
 {
+ // an engine per thread, which neither races with the other threads nor
+ // reseeds the std::rand() of the rest of the program
+ thread_local std::mt19937 engine( unsigned( time( nullptr ) ) );
  int pivot , rango;
- srand( (unsigned)time( NULL ) );
 
  if( sx < dx ) {
-  pivot = rand() % ( dx - sx ) + sx;
+  pivot = std::uniform_int_distribution< int >( sx , dx - 1 )( engine );
 
   rango = Distrib( sx , pivot , dx );
   capSort( sx , rango - 1 );

@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `BenBound::capSort()` chooses its pivots by a `std::mt19937` per thread
+  rather than by `std::rand()`, which it reseeded by the time at each call,
+  thus changing the random numbers of the rest of the program, and which
+  raced with the other threads; the sorted capacities are the same
+
 - `SingleFlowDCRBendersSolver::process_outstanding_Modification()` takes
   the active lock on the queue of the `Modification` by a scoped lock,
   which is given back however the scope is left, also by an exception
