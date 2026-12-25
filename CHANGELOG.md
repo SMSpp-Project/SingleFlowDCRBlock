@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- the active lock on the queue of the `Modification` is taken by the
+  `FlagLock` of SMS++, which does the same, rather than by a spin and a
+  private guard (`ModUnlock`)
+
 - the Doxygen of `SingleFlowDCRBendersSolver` says what each value of
   `intReuseCuts`, `intWarmLambda`, `intSkipSame` and `intRminStart` (all 0
   by default) does, with the condition that keeps a reused cut valid and

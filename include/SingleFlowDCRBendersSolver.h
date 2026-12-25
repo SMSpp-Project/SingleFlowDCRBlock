@@ -807,12 +807,7 @@ public:
   // being nice to other processes and do it all with v_mod under lock,
   // which is given back however the scope is left
   {
-   while( f_mod_lock.test_and_set( std::memory_order_acquire ) )
-    ;
-   struct ModUnlock {
-    std::atomic_flag & f;
-    ~ModUnlock() { f.clear( std::memory_order_release ); }
-    } mod_unlock{ f_mod_lock };
+   FlagLock lck( f_mod_lock );
 
    // process all the Modifications
    for( auto & mod : v_mod )
